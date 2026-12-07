@@ -1,12 +1,7 @@
 Source: gnome-settings-daemon
 X-Style: black
 Standards-Version: 4.7.4
-Maintainer: Debian GNOME Maintainers <pkg-gnome-maintainers@lists.alioth.debian.org>
-Uploaders:
- Amin Bandali <bandali@ubuntu.com>,
- Jeremy Bícha <jbicha@ubuntu.com>,
- Laurent Bigonville <bigon@debian.org>,
- Marco Trevisan (Treviño) <marco@ubuntu.com>,
+Maintainer: Edson Juliano Drosdeck <edson@policorp.com.br>
 Section: gnome
 Build-Depends:
  debhelper-compat (= 14),
@@ -50,8 +45,6 @@ Build-Depends:
  systemd-dev [linux-any],
  xkb-data,
  xwayland <!nocheck>,
-Vcs-Browser: https://salsa.debian.org/gnome-team/gnome-settings-daemon
-Vcs-Git: https://salsa.debian.org/gnome-team/gnome-settings-daemon.git
 Homepage: https://gitlab.gnome.org/GNOME/gnome-settings-daemon
 
 Package: gnome-settings-daemon
