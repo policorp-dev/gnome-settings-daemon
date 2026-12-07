@@ -13,6 +13,8 @@ import math
 import os
 import os.path
 import signal
+import dbusmock
+from pathlib import Path
 
 project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 builddir = os.environ.get('BUILDDIR', os.path.dirname(__file__))
@@ -31,49 +33,23 @@ DBusGMainLoop(set_as_default=True)
 
 import gi
 gi.require_version('UPowerGlib', '1.0')
-gi.require_version('UMockdev', '1.0')
 
 from gi.repository import Gio
 from gi.repository import GLib
 from gi.repository import UPowerGlib
-from gi.repository import UMockdev
 
-# There must be a better way to do a version comparison ... but this works
-mutter_version = subprocess.run(['mutter', '--version'], stdout=subprocess.PIPE).stdout.decode().strip()
-assert mutter_version.startswith('mutter ')
-mutter_version = mutter_version[7:].split('.')
 
-def mutter_at_least(version):
-    global mutter_version
-    version = version.split('.')
+_GNOME_SESSION_SERVICE_PATH = '/usr/libexec/gnome-session-service'
 
-    for i in range(max(len(mutter_version), len(version))):
-        m = mutter_version[i]
-        try:
-            m = int(m)
-        except:
-            pass
-
-        v = version[i]
-        try:
-            v = int(v)
-        except:
-            pass
-
-        try:
-            if m > v:
-                return True
-            elif m < v:
-                return False
-        except TypeError:
-            # String is smaller than integer
-            if isinstance(m, str):
-                return False
-            else:
-                return True
-
-    # assume equal
-    return True
+def dbusmock_template(name):
+    template = (
+        Path(os.path.realpath(__file__)).parent
+        / "dbusmock-templates"
+        / f"{name}.py"
+    )
+    assert template.exists()
+    assert template.suffix == ".py"
+    return template.absolute().as_posix()
 
 class PowerPluginBase(gsdtestcase.GSDTestCase):
     '''Test the power plugin'''
@@ -88,28 +64,20 @@ class PowerPluginBase(gsdtestcase.GSDTestCase):
         os.environ['GSD_MOCK_EXTERNAL_MONITOR_FILE'] = self.mock_external_monitor_file
         self.addCleanup(self.delete_external_monitor_file)
 
-        self.check_logind_gnome_session()
         self.start_logind()
         self.addCleanup(self.stop_logind)
 
-        # Setup umockdev testbed
-        self.testbed = UMockdev.Testbed.new()
-        self.addCleanup(self.cleanup_testbed)
-        os.environ['UMOCKDEV_DIR'] = self.testbed.get_root_dir()
+        # start mock mutter
+        (self.mockmutter, self.obj_mockmutter) = self.spawn_server_template(dbusmock_template('mutter'))
+        self.addCleanup(self.stop_process, self.mockmutter)
 
-        # Create a mock backlight device
-        # Note that this function creates a different or even no backlight
-        # device based on the name of the test.
-        self.add_backlight()
-
-        if 'HAVE_SYSFS_BACKLIGHT' in os.environ and os.environ['HAVE_SYSFS_BACKLIGHT'] == '1':
-            self.skip_sysfs_backlight = False
-        else:
-            self.skip_sysfs_backlight = True
+        # start mock gnome-shell
+        (self.gnomeshell, self.obj_gnomeshell) = self.spawn_server_template(dbusmock_template('gnome-shell'))
+        self.addCleanup(self.stop_process, self.gnomeshell)
 
         # start mock upowerd
         (self.upowerd, self.obj_upower) = self.spawn_server_template(
-            'upower', {'DaemonVersion': '0.99', 'OnBattery': True, 'LidIsClosed': False})
+            'upower', {'DaemonVersion': '0.99', 'OnBattery': True})
         self.addCleanup(self.stop_process, self.upowerd)
 
         # start mock gnome-shell screensaver
@@ -156,14 +124,6 @@ class PowerPluginBase(gsdtestcase.GSDTestCase):
         # Disable PulseAudio output from libcanberra
         env['CANBERRA_DRIVER'] = 'null'
 
-        # Use dummy script as testing backlight helper
-        env['GSD_BACKLIGHT_HELPER'] = os.path.join (project_root, 'plugins', 'power', 'test-backlight-helper')
-        if 'POWER_LD_PRELOAD' in env:
-            if 'LD_PRELOAD' in env and env['LD_PRELOAD']:
-                env['LD_PRELOAD'] = ':'.join((env['POWER_LD_PRELOAD'], env['LD_PRELOAD']))
-            else:
-                env['LD_PRELOAD'] = env['POWER_LD_PRELOAD']
-
         self.start_plugin(env)
         self.addCleanup(self.stop_plugin)
 
@@ -175,76 +135,30 @@ class PowerPluginBase(gsdtestcase.GSDTestCase):
 
         self.p_notify_log.clear()
 
-    def cleanup_testbed(self):
-        del self.testbed
-
     def delete_external_monitor_file(self):
         try:
             os.unlink(self.mock_external_monitor_file)
         except OSError:
             pass
 
-    def check_logind_gnome_session(self):
-        '''Check that gnome-session is built with logind support'''
-
-        path = GLib.find_program_in_path ('gnome-session')
-        assert(path)
-        (success, data) = GLib.file_get_contents (path)
-        lines = data.split(b'\n')
-        new_path = None
-        for line in lines:
-            items = line.split()
-            if items and items[0] == b'exec':
-                new_path = items[1]
-        if not new_path:
-            self.fail("could not get gnome-session's real path from %s" % path)
-        path = new_path
-        ldd = subprocess.Popen(['ldd', path], stdout=subprocess.PIPE)
-        out = ldd.communicate()[0]
-        if not b'libsystemd.so.0' in out:
-            self.fail('gnome-session is not built with logind support')
-
     def get_status(self):
         return self.obj_session_presence_props.Get('org.gnome.SessionManager.Presence', 'status')
 
-    def backlight_defaults(self):
-        # Hack to modify the brightness defaults before starting gsd-power.
-        # The alternative would be to create two separate test files.
-        if 'no_backlight' in self.id():
-            return None, None
-        elif 'legacy_brightness' in self.id():
-            return 15, 15
-        else:
-            return 100, 50
+    def set_on_external_power(self, state):
+        # logind does not send PropertiesChanged signal for OnExternalPower:
+        # So use a SetOnExternalPower method on the mock interface instead of Set().
+        logind_mock_intf = dbus.Interface(self.logind_obj, dbusmock.MOCK_IFACE)
+        logind_mock_intf.SetOnExternalPower(state)
 
-    def add_backlight(self, _type="raw"):
-        max_brightness, brightness = self.backlight_defaults()
+        self.obj_upower.Set('org.freedesktop.UPower', 'OnBattery', not state)
+        self.obj_upower.EmitSignal('', 'Changed', '', [], dbus_interface='org.freedesktop.DBus.Mock')
 
-        if max_brightness is None:
-            self.backlight = None
-            return
+    def set_lid_closed(self, state):
+        self.logind_obj.Set('org.freedesktop.login1.Manager', 'LidClosed', state)
+        self.logind_obj.EmitSignal('', 'Changed', '', [], dbus_interface='org.freedesktop.DBus.Mock')
 
-        # Undo mangling done in GSD
-        if max_brightness >= 99:
-            max_brightness += 1
-            brightness += 1
-
-        # This needs to be done before starting gsd-power!
-        self.backlight = self.testbed.add_device('backlight', 'mock_backlight', None,
-                                                 ['type', _type,
-                                                  'max_brightness', str(max_brightness),
-                                                  'brightness', str(brightness)],
-                                                 [])
-
-    def get_brightness(self):
-        max_brightness = int(open(os.path.join(self.testbed.get_root_dir() + self.backlight, 'max_brightness')).read())
-
-        # self.backlight contains the leading slash, so os.path.join doesn't quite work
-        res = int(open(os.path.join(self.testbed.get_root_dir() + self.backlight, 'brightness')).read())
-        # Undo mangling done in GSD
-        if max_brightness >= 99:
-            res -= 1
-        return res
+        self.obj_upower.Set('org.freedesktop.UPower', 'LidIsClosed', state)
+        self.obj_upower.EmitSignal('', 'Changed', '', [], dbus_interface='org.freedesktop.DBus.Mock')
 
     def set_has_external_monitor(self, external):
         if external:
@@ -278,13 +192,13 @@ class PowerPluginBase(gsdtestcase.GSDTestCase):
 
         Fail after the given timeout.
         '''
-        self.session_log.check_line(b'GsmManager: requesting logout', timeout)
+        self.session_log.check_line_re(b'GsmManager: requesting( forced)? logout', timeout)
 
     def check_no_logout(self, seconds):
         '''Check that no logout is requested in the given time'''
 
         # wait for specified time to ensure it didn't do anything
-        self.session_log.check_no_line(b'GsmManager: requesting logout', seconds)
+        self.session_log.check_no_line_re(b'GsmManager: requesting.*logout', seconds)
 
     def check_for_suspend(self, timeout, methods=COMMON_SUSPEND_METHODS):
         '''Check that one of the given suspend methods are requested. Default
@@ -451,9 +365,16 @@ class PowerPluginTestScreensaver(PowerPluginBase):
         # fake user activity and check that the screen is unblanked.
         time.sleep(0.5)
         self.reset_idle_timer()
+        # Wait a bit for shell_brightness_set_dimming to run, as our debug message
+        # is printed before that code runs.
+        time.sleep(0.5)
         self.check_unblank(2)
-        if not self.skip_sysfs_backlight:
-            self.assertTrue(self.get_brightness() == gsdpowerconstants.GSD_MOCK_DEFAULT_BRIGHTNESS , 'incorrect unblanked brightness (%d != %d)' % (self.get_brightness(), gsdpowerconstants.GSD_MOCK_DEFAULT_BRIGHTNESS))
+
+        mock_intf = dbus.Interface(self.obj_gnomeshell, dbusmock.MOCK_IFACE)
+        method_calls = mock_intf.GetMethodCalls("SetDimming")
+        self.assertEqual(len(method_calls), 1, 'did not call dim')
+        _, args = method_calls[-1]
+        self.assertFalse(args[0], 'expected disabled dimming')
 
         # Check for no blank before the normal blank timeout
         self.check_no_blank(gsdpowerconstants.SCREENSAVER_TIMEOUT_BLANK - 4)
@@ -616,6 +537,8 @@ class PowerPluginTestLid(PowerPluginBase):
         Gio.Settings.sync()
 
         # create inhibitor
+        # BUG: https://gitlab.gnome.org/GNOME/gnome-settings-daemon/-/issues/918
+        # closing the lid triggers suspend even when inhibited.
         inhibit_id = self.obj_session_mgr.Inhibit(
             'testsuite', dbus.UInt32(0), 'for testing',
             dbus.UInt32(gsdpowerenums.GSM_INHIBITOR_FLAG_SUSPEND),
@@ -625,8 +548,7 @@ class PowerPluginTestLid(PowerPluginBase):
         self.check_for_lid_uninhibited(gsdpowerconstants.LID_CLOSE_SAFETY_TIMEOUT + 2)
 
         # Close the lid
-        self.obj_upower.Set('org.freedesktop.UPower', 'LidIsClosed', True)
-        self.obj_upower.EmitSignal('', 'Changed', '', [], dbus_interface='org.freedesktop.DBus.Mock')
+        self.set_lid_closed(True)
 
         # Check that we've blanked
         time.sleep(2)
@@ -644,6 +566,8 @@ class PowerPluginTestLid(PowerPluginBase):
         '''Check that we do blank on lid closing, if the machine will not suspend'''
 
         # create inhibitor
+        # BUG: https://gitlab.gnome.org/GNOME/gnome-settings-daemon/-/issues/918
+        # closing the lid triggers suspend even when inhibited.
         inhibit_id = self.obj_session_mgr.Inhibit(
             'testsuite', dbus.UInt32(0), 'for testing',
             dbus.UInt32(gsdpowerenums.GSM_INHIBITOR_FLAG_SUSPEND),
@@ -653,8 +577,7 @@ class PowerPluginTestLid(PowerPluginBase):
         self.check_for_lid_uninhibited(gsdpowerconstants.LID_CLOSE_SAFETY_TIMEOUT + 2)
 
         # Close the lid
-        self.obj_upower.Set('org.freedesktop.UPower', 'LidIsClosed', True)
-        self.obj_upower.EmitSignal('', 'Changed', '', [], dbus_interface='org.freedesktop.DBus.Mock')
+        self.set_lid_closed(True)
 
         # Check that we've blanked
         self.check_blank(4)
@@ -664,11 +587,12 @@ class PowerPluginTestLid(PowerPluginBase):
                 dbus_interface='org.gnome.SessionManager')
         # At this point logind should suspend for us
 
-    @unittest.skipIf(not mutter_at_least('42.0'), reason="mutter is too old and may be buggy")
     def test_unblank_on_lid_open(self):
         '''Check that we do unblank on lid opening, if the machine will not suspend'''
 
         # create inhibitor
+        # BUG: https://gitlab.gnome.org/GNOME/gnome-settings-daemon/-/issues/918
+        # closing the lid triggers suspend even when inhibited.
         inhibit_id = self.obj_session_mgr.Inhibit(
             'testsuite', dbus.UInt32(0), 'for testing',
             dbus.UInt32(gsdpowerenums.GSM_INHIBITOR_FLAG_SUSPEND),
@@ -678,15 +602,16 @@ class PowerPluginTestLid(PowerPluginBase):
         self.check_for_lid_uninhibited(gsdpowerconstants.LID_CLOSE_SAFETY_TIMEOUT + 2)
 
         # Close the lid
-        self.obj_upower.Set('org.freedesktop.UPower', 'LidIsClosed', True)
-        self.obj_upower.EmitSignal('', 'Changed', '', [], dbus_interface='org.freedesktop.DBus.Mock')
+        self.set_lid_closed(True)
+
+        # Give the gsm-presence some time to set up gnome_idle_monitor_add_user_active_watch
+        time.sleep(0.5)
 
         # Check that we've blanked
         self.check_blank(2)
 
         # Reopen the lid
-        self.obj_upower.Set('org.freedesktop.UPower', 'LidIsClosed', False)
-        self.obj_upower.EmitSignal('', 'Changed', '', [], dbus_interface='org.freedesktop.DBus.Mock')
+        self.set_lid_closed(False)
 
         # Check for unblanking
         self.check_unblank(2)
@@ -709,19 +634,19 @@ class PowerPluginTestDim(PowerPluginBase):
         self.settings_gsd_power['sleep-inactive-battery-timeout'] = idle_delay + 1
         self.settings_gsd_power['sleep-inactive-battery-type'] = 'suspend'
         Gio.Settings.sync()
-        # This is an absolute percentage, and our brightness is 0..100
-        dim_level = self.settings_gsd_power['idle-brightness'];
 
         # Check that we're not idle
         self.assertEqual(self.get_status(), gsdpowerenums.GSM_PRESENCE_STATUS_AVAILABLE)
 
         # Wait and check we're not idle, but dimmed
         self.check_dim(gsdpowerconstants.MINIMUM_IDLE_DIM_DELAY + 1)
-        # Give time for the brightness to change
+        # Give time for the dimming to get called
         time.sleep(2)
-        if not self.skip_sysfs_backlight:
-            level = self.get_brightness();
-            self.assertTrue(level == dim_level, 'incorrect dim brightness (%d != %d)' % (level, dim_level))
+        mock_intf = dbus.Interface(self.obj_gnomeshell, dbusmock.MOCK_IFACE)
+        method_calls = mock_intf.GetMethodCalls("SetDimming")
+        self.assertEqual(len(method_calls), 1, 'did not call dim')
+        _, args = method_calls[-1]
+        self.assertTrue(args[0] == True, 'expected enabled dimming')
 
         self.assertEqual(self.get_status(), gsdpowerenums.GSM_PRESENCE_STATUS_AVAILABLE)
 
@@ -740,9 +665,13 @@ class PowerPluginTestDim(PowerPluginBase):
         self.logind_obj.EmitSignal('', 'PrepareForSleep', 'b', [False], dbus_interface='org.freedesktop.DBus.Mock')
         time.sleep(1)
 
-        # And check that we have the pre-dim brightness
-        if not self.skip_sysfs_backlight:
-            self.assertTrue(self.get_brightness() == gsdpowerconstants.GSD_MOCK_DEFAULT_BRIGHTNESS , 'incorrect unblanked brightness (%d != %d)' % (self.get_brightness(), gsdpowerconstants.GSD_MOCK_DEFAULT_BRIGHTNESS))
+        # And check that we disabled dimming
+        time.sleep(2)
+        mock_intf = dbus.Interface(self.obj_gnomeshell, dbusmock.MOCK_IFACE)
+        method_calls = mock_intf.GetMethodCalls("SetDimming")
+        self.assertEqual(len(method_calls), 2, 'did not call dim')
+        _, args = method_calls[-1]
+        self.assertTrue(args[0] == False, 'expected disabled dimming')
 
     def test_lid_close_inhibition(self):
         '''Check that we correctly inhibit suspend with an external monitor'''
@@ -758,8 +687,7 @@ class PowerPluginTestDim(PowerPluginBase):
         self.check_no_lid_uninhibited(gsdpowerconstants.LID_CLOSE_SAFETY_TIMEOUT + 1)
 
         # Close the lid
-        self.obj_upower.Set('org.freedesktop.UPower', 'LidIsClosed', True)
-        self.obj_upower.EmitSignal('', 'Changed', '', [], dbus_interface='org.freedesktop.DBus.Mock')
+        self.set_lid_closed(True)
         time.sleep(0.5)
 
         # Unplug the external monitor
@@ -1059,8 +987,12 @@ class PowerPluginTestBrightness(PowerPluginBase):
 
         self.check_suspend_no_hibernate(7)
 
-    def disabled_test_unindle_on_ac_plug(self):
-        idle_delay = round(gsdpowerconstants.MINIMUM_IDLE_DIM_DELAY / gsdpowerconstants.IDLE_DELAY_TO_IDLE_DIM_MULTIPLIER)
+class PowerPluginTestUnidle(PowerPluginBase):
+    def test_unidle_on_ac_plug(self):
+        idle_delay = round(
+            gsdpowerconstants.MINIMUM_IDLE_DIM_DELAY
+            / gsdpowerconstants.IDLE_DELAY_TO_IDLE_DIM_MULTIPLIER
+        )
         self.settings_session['idle-delay'] = idle_delay
         Gio.Settings.sync()
 
@@ -1068,8 +1000,7 @@ class PowerPluginTestBrightness(PowerPluginBase):
         self.check_dim(idle_delay + 2)
 
         # Plug in the AC
-        self.obj_upower.Set('org.freedesktop.UPower', 'OnBattery', False)
-        self.obj_upower.EmitSignal('', 'Changed', '', [], dbus_interface='org.freedesktop.DBus.Mock')
+        self.set_on_external_power(True)
 
         # Check that we undim
         self.check_undim(gsdpowerconstants.POWER_UP_TIME_ON_AC / 2)
@@ -1078,8 +1009,7 @@ class PowerPluginTestBrightness(PowerPluginBase):
         self.check_dim(idle_delay + 2)
 
         # Unplug the AC
-        self.obj_upower.Set('org.freedesktop.UPower', 'OnBattery', True)
-        self.obj_upower.EmitSignal('', 'Changed', '', [], dbus_interface='org.freedesktop.DBus.Mock')
+        self.set_on_external_power(False)
 
         # Check that we undim
         self.check_undim(gsdpowerconstants.POWER_UP_TIME_ON_AC / 2)
@@ -1087,200 +1017,89 @@ class PowerPluginTestBrightness(PowerPluginBase):
         # And wait a little more to see us dim again
         self.check_dim(idle_delay + 2)
 
+    def test_unidle_timer_reset_on_consecutive_ac_events(self):
+        idle_delay = (
+            round(
+                gsdpowerconstants.MINIMUM_IDLE_DIM_DELAY
+                / gsdpowerconstants.IDLE_DELAY_TO_IDLE_DIM_MULTIPLIER
+            ) + (gsdpowerconstants.POWER_UP_TIME_ON_AC * 2)
+        )
+
+        self.settings_session['idle-delay'] = idle_delay
+        Gio.Settings.sync()
+
+        # Wait for dimming on idle
+        self.check_dim(idle_delay)
+
+        # Plug in the AC
+        self.set_on_external_power(True)
+
+        # Confirm that we undimmed
+        self.check_undim(0.5)
+
+        # Sleep halfway through the timer
+        time.sleep(gsdpowerconstants.POWER_UP_TIME_ON_AC / 2)
+
+        # Unplug the AC
+        self.set_on_external_power(False)
+
+        # Check that we wait for the whole POWER_UP_TIME_ON_AC
+        self.check_no_dim(gsdpowerconstants.POWER_UP_TIME_ON_AC)
+
+        # And wait a little more to see us dim again
+        self.check_dim(gsdpowerconstants.POWER_UP_TIME_ON_AC)
+
+    def test_return_to_idle_canceled_on_activity(self):
+        idle_delay = (
+            round(
+                gsdpowerconstants.MINIMUM_IDLE_DIM_DELAY
+                / gsdpowerconstants.IDLE_DELAY_TO_IDLE_DIM_MULTIPLIER
+            )
+            + gsdpowerconstants.POWER_UP_TIME_ON_AC
+        )
+
+        self.settings_session['idle-delay'] = idle_delay
+        Gio.Settings.sync()
+
+        # Wait for idle
+        self.check_dim(idle_delay + 2)
+
+        # Plug in the AC
+        self.set_on_external_power(True)
+
+        # Check that we unblanked
+        self.check_undim(5)
+
+        # Set active state
+        self.reset_idle_timer()
+
+        # Check that we don't dim after activity
+        self.check_no_dim(gsdpowerconstants.POWER_UP_TIME_ON_AC + 1)
+
+    def test_unidle_on_screensaver_wake_up_signal(self):
+        """https://bugzilla.gnome.org/show_bug.cgi?id=726056"""
+
+        # Lock the screen via screensaver
+        self.obj_screensaver.SetActive(True)
+
+        # Check that we immediately blanked
+        self.check_blank(0.5)
+
+        # Wake up the screen
+        self.obj_screensaver.EmitSignal(
+            '', 'WakeUpScreen', '', [], dbus_interface='org.freedesktop.DBus.Mock'
+        )
+
+        # Check that we unblanked
+        self.check_unblank(5)
+
+        time.sleep(gsdpowerconstants.POWER_UP_TIME_ON_AC)
+
+        # Check that we blanked again
+        self.check_blank(1)
+
+
 class PowerPluginTestBrightnessStep(PowerPluginBase):
-    def test_brightness_stepping(self):
-        '''Check that stepping the backlight works as expected'''
-
-        if self.skip_sysfs_backlight:
-            self.skipTest("sysfs backlight support required for test")
-
-        obj_gsd_power = self.session_bus_con.get_object(
-            'org.gnome.SettingsDaemon.Power', '/org/gnome/SettingsDaemon/Power')
-        obj_gsd_power_screen_iface = dbus.Interface(obj_gsd_power, 'org.gnome.SettingsDaemon.Power.Screen')
-
-        # Each of the step calls will only return when the value was written
-        start = time.time()
-        # We start at 50% and step by 5% each time
-        obj_gsd_power_screen_iface.StepUp()
-        self.assertEqual(self.get_brightness(), 55)
-        obj_gsd_power_screen_iface.StepUp()
-        self.assertEqual(self.get_brightness(), 60)
-        obj_gsd_power_screen_iface.StepUp()
-        self.assertEqual(self.get_brightness(), 65)
-        obj_gsd_power_screen_iface.StepUp()
-        self.assertEqual(self.get_brightness(), 70)
-        stop = time.time()
-        # This needs to take more than 0.8 seconds as each write is delayed by
-        # 0.2 seconds by the test backlight helper
-        self.assertGreater(stop - start, 0.8)
-
-        # Now, the same thing should work fine if we step multiple times,
-        # even if we are so quick that compression will happen.
-        # Use a list to keep rack of replies (as integer is immutable and would
-        # not be modified in the outer scope)
-        replies = [0]
-
-        def handle_reply(*args):
-            replies[0] += 1
-
-        def last_reply(*args):
-            replies[0] += 1
-            loop.quit()
-
-        def error_handler(*args):
-            loop.quit()
-
-        start = time.time()
-        obj_gsd_power_screen_iface.StepDown(reply_handler=handle_reply, error_handler=error_handler)
-        obj_gsd_power_screen_iface.StepDown(reply_handler=handle_reply, error_handler=error_handler)
-        obj_gsd_power_screen_iface.StepDown(reply_handler=handle_reply, error_handler=error_handler)
-        obj_gsd_power_screen_iface.StepDown(reply_handler=last_reply, error_handler=error_handler)
-        loop = GLib.MainLoop()
-        loop.run()
-        stop = time.time()
-
-        # The calls need to be returned in order. As we got the last reply, all
-        # others must have been received too.
-        self.assertEqual(replies[0], 4)
-        # Four steps down, so back at 50%
-        self.assertEqual(self.get_brightness(), 50)
-        # And compression must have happened, so it should take less than 0.8s
-        self.assertLess(stop - start, 0.8)
-
-    def test_brightness_compression(self):
-        '''Check that compression also happens when setting the property'''
-
-        if self.skip_sysfs_backlight:
-            self.skipTest("sysfs backlight support required for test")
-
-        # Now test that the compression works correctly.
-        # NOTE: Relies on the implementation detail, that the property setter
-        #       returns immediately rather than waiting for the brightness to
-        #       be updated.
-        # Should this ever be fixed, then this will need to be changed to use
-        # async dbus calls similar to the stepping code
-
-        obj_gsd_power = self.session_bus_con.get_object(
-            'org.gnome.SettingsDaemon.Power', '/org/gnome/SettingsDaemon/Power')
-        obj_gsd_power_prop_iface = dbus.Interface(obj_gsd_power, dbus.PROPERTIES_IFACE)
-
-        # Quickly ramp the brightness up
-        for brightness in range(70, 91):
-            obj_gsd_power_prop_iface.Set('org.gnome.SettingsDaemon.Power.Screen', 'Brightness', brightness)
-
-        # The brightness of 80 should be in effect after slightly more than
-        # 0.4 seconds. If compression does not work as expected, this would take
-        # more than 5 seconds for the 20 steps.
-        time.sleep(2.0)
-        self.assertEqual(self.get_brightness(), 90)
-
-    def test_brightness_uevent(self):
-        if self.skip_sysfs_backlight:
-            self.skipTest("sysfs backlight support required for test")
-
-        obj_gsd_power = self.session_bus_con.get_object(
-            'org.gnome.SettingsDaemon.Power', '/org/gnome/SettingsDaemon/Power')
-        obj_gsd_power_prop_iface = dbus.Interface(obj_gsd_power, dbus.PROPERTIES_IFACE)
-
-        brightness = obj_gsd_power_prop_iface.Get('org.gnome.SettingsDaemon.Power.Screen', 'Brightness')
-        self.assertEqual(50, brightness)
-
-        # Check that the brightness is updated if it was changed through some
-        # other mechanism (e.g. firmware).
-        # Set to 80+1 because of the GSD offset (see add_backlight).
-        self.testbed.set_attribute(self.backlight, 'brightness', '81')
-        self.testbed.uevent(self.backlight, 'change')
-
-        self.check_plugin_log('GsdBacklight: Got uevent', 1, 'gsd-power did not process uevent')
-        time.sleep(0.2)
-
-        brightness = obj_gsd_power_prop_iface.Get('org.gnome.SettingsDaemon.Power.Screen', 'Brightness')
-        self.assertEqual(80, brightness)
-
-    def test_brightness_step(self):
-        if self.skip_sysfs_backlight:
-            self.skipTest("sysfs backlight support required for test")
-
-        for l in self.plugin_startup_msgs:
-            if b'Step size for backlight is 5.' in l:
-                break
-        else:
-            self.fail('Step size is not 5')
-
-    def test_legacy_brightness_step(self):
-        if self.skip_sysfs_backlight:
-            self.skipTest("sysfs backlight support required for test")
-
-        for l in self.plugin_startup_msgs:
-            if b'Step size for backlight is 1.' in l:
-                break
-        else:
-            self.fail('Step size is not 1')
-
-    def test_legacy_brightness_rounding(self):
-        if self.skip_sysfs_backlight:
-            self.skipTest("sysfs backlight support required for test")
-
-        obj_gsd_power = self.session_bus_con.get_object(
-            'org.gnome.SettingsDaemon.Power', '/org/gnome/SettingsDaemon/Power')
-        obj_gsd_power_prop_iface = dbus.Interface(obj_gsd_power, dbus.PROPERTIES_IFACE)
-
-        obj_gsd_power_prop_iface.Set('org.gnome.SettingsDaemon.Power.Screen', 'Brightness', 0)
-        time.sleep(0.6)
-        self.assertEqual(self.get_brightness(), 0)
-        obj_gsd_power_prop_iface.Set('org.gnome.SettingsDaemon.Power.Screen', 'Brightness', 10)
-        time.sleep(0.6)
-        self.assertEqual(self.get_brightness(), 2)
-        obj_gsd_power_prop_iface.Set('org.gnome.SettingsDaemon.Power.Screen', 'Brightness', 20)
-        time.sleep(0.6)
-        self.assertEqual(self.get_brightness(), 3)
-        obj_gsd_power_prop_iface.Set('org.gnome.SettingsDaemon.Power.Screen', 'Brightness', 25)
-        time.sleep(0.6)
-        self.assertEqual(self.get_brightness(), 4)
-        obj_gsd_power_prop_iface.Set('org.gnome.SettingsDaemon.Power.Screen', 'Brightness', 49)
-        time.sleep(0.6)
-        self.assertEqual(self.get_brightness(), 7)
-        obj_gsd_power_prop_iface.Set('org.gnome.SettingsDaemon.Power.Screen', 'Brightness', 50)
-        time.sleep(0.6)
-        self.assertEqual(self.get_brightness(), 8)
-        obj_gsd_power_prop_iface.Set('org.gnome.SettingsDaemon.Power.Screen', 'Brightness', 56)
-        time.sleep(0.6)
-        self.assertEqual(self.get_brightness(), 8)
-        obj_gsd_power_prop_iface.Set('org.gnome.SettingsDaemon.Power.Screen', 'Brightness', 57)
-        time.sleep(0.6)
-        self.assertEqual(self.get_brightness(), 9)
-        obj_gsd_power_prop_iface.Set('org.gnome.SettingsDaemon.Power.Screen', 'Brightness', 98)
-        time.sleep(0.6)
-        self.assertEqual(self.get_brightness(), 15)
-
-    def test_no_backlight(self):
-        '''Check that backlight brightness DBus api without a backlight'''
-
-        obj_gsd_power = self.session_bus_con.get_object(
-            'org.gnome.SettingsDaemon.Power', '/org/gnome/SettingsDaemon/Power')
-        obj_gsd_power_props = dbus.Interface(obj_gsd_power, dbus.PROPERTIES_IFACE)
-        obj_gsd_power_screen = dbus.Interface(obj_gsd_power, 'org.gnome.SettingsDaemon.Power.Screen')
-
-        # We expect -1 to be returned
-        brightness = obj_gsd_power_props.Get('org.gnome.SettingsDaemon.Power.Screen', 'Brightness')
-        self.assertEqual(brightness, -1)
-
-        # Trying to set the brightness
-        with self.assertRaises(dbus.DBusException) as exc:
-            obj_gsd_power_props.Set('org.gnome.SettingsDaemon.Power.Screen', 'Brightness', 1)
-
-        self.assertEqual(exc.exception.get_dbus_message(), 'No usable backlight could be found!')
-
-        with self.assertRaises(dbus.DBusException) as exc:
-            obj_gsd_power_screen.StepUp()
-
-        self.assertEqual(exc.exception.get_dbus_message(), 'No usable backlight could be found!')
-
-        with self.assertRaises(dbus.DBusException) as exc:
-            obj_gsd_power_screen.StepDown()
-
-        self.assertEqual(exc.exception.get_dbus_message(), 'No usable backlight could be found!')
-
     def test_power_saver_on_low_battery(self):
         '''Check that the power-saver profile gets held when low on battery'''
 
@@ -1308,3 +1127,4 @@ class PowerPluginTestBrightnessStep(PowerPluginBase):
 
 # avoid writing to stderr
 unittest.main(testRunner=unittest.TextTestRunner(stream=sys.stdout, verbosity=2))
+

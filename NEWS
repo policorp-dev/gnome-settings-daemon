@@ -1,4 +1,175 @@
 ============
+Version 51.0
+============
+- Translation updates
+
+=============
+Version 51.rc
+=============
+- Translation updates
+- CI improvements
+
+Power:
+- Avoid overlap between panel dimming and idle sleep notification
+
+===============
+Version 51.beta
+===============
+- Translation updates
+
+Usb-protection:
+- Refactors and improvements
+- Rely on newer gnome-session for active session tracking
+
+================
+Version 51.alpha
+================
+- Translation updates
+- Update gnome-volume-control dependency
+
+Housekeeping:
+- Fix launching baobab
+- Fix use-after free
+
+Power:
+- Make temporary unidle play well with inhibitors
+
+============
+Version 50.1
+============
+- Build improvements for systemd-less systems
+
+============
+Version 50.0
+============
+- Translation updates
+
+Media-keys:
+- Ignore suspend inhibitors on explicit actions
+
+=============
+Version 50.rc
+=============
+- Translation updates
+- Test suite improvements
+
+===============
+Version 50.beta
+===============
+- Translation updates
+- Update gnome-volume-control submodule
+
+Color:
+- Use libnotify app launch context
+
+Datetime:
+- Use libnotify app launch context
+- Harden timezone logic and fix coordinate parsing
+
+Housekeeping:
+- Use libnotify app launch context
+
+Media-keys:
+- Clamp volume when disabling over-amplification
+
+Printing:
+- Use libnotify app launch context
+
+Smartcard:
+- Reproduceable build improvements
+
+================
+Version 50.alpha
+================
+- Translation updates
+- Removed -Dx11 build option
+
+Color:
+- Plugged leaks
+
+Housekeeping:
+- Performance improvements
+- Donation reminder notification got a lesser priority
+
+Power:
+- Fixes to ambient light sensor handling
+- Fixed eager suspend after resume with NVidia hardware
+- Multiple improvements to the test suite
+
+Sharing:
+- Start or stop sharing services independently of network
+  availability
+- Systemd integration cleanups
+
+============
+Version 49.1
+============
+- Translation updates
+
+Power:
+- Avoid xext dependency
+
+Xsettings:
+- Build only if X11 or Xwayland are enabled
+
+============
+Version 49.0
+============
+- Translation updates
+
+Power:
+- Avoid polling light sensor if ambient light setting is disabled
+
+=============
+Version 49.rc
+=============
+- Translation updates
+- Update to GNOME Session changes
+
+Power:
+- Fix check for shell-managed brightness
+- Refactor light sensor enablement
+
+A11y-settings:
+- Manage Orca lifetime
+
+===============
+Version 49.beta
+===============
+- Translation updates
+- Drop dependency on GTK4
+- Add xwayland/x11 build options
+
+Power:
+- Do not treat all notifications as critical
+- Let backlight auto-dimming in control of GNOME Shell
+
+Housekeeping:
+- Add new donation reminder notification
+
+==================
+Version 49.alpha.1
+==================
+
+Keyboard:
+- Drop keyboard bell GSettings schema leftovers
+
+================
+Version 49.alpha
+================
+- Translation updates
+- Update to GTK4
+
+Power:
+- Use new Mutter backlight D-Bus interface
+
+Wacom:
+- Drop support to update per-button OLED screens in Wacom
+  Intuos 4 model with descriptive actions. This tablet model
+  will still be functional, but the tiny screens besides the
+  pad buttons will remain blank.
+
+============
 Version 48.1
 ============
 - Translation updates

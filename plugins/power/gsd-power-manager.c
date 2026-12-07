@@ -25,24 +25,19 @@
 #include <stdlib.h>
 #include <string.h>
 #include <glib/gi18n.h>
-#include <gtk/gtk.h>
 #include <libupower-glib/upower.h>
 #include <libnotify/notify.h>
-#include <canberra-gtk.h>
 #include <glib-unix.h>
 #include <gio/gunixfdlist.h>
 
 #define GNOME_DESKTOP_USE_UNSTABLE_API
 #include <libgnome-desktop/gnome-idle-monitor.h>
 
-#include <gsd-input-helper.h>
-
 #include "gsd-power-constants.h"
 #include "gsm-inhibitor-flag.h"
 #include "gsm-presence-flag.h"
 #include "gsm-manager-logout-mode.h"
 #include "gpm-common.h"
-#include "gsd-backlight.h"
 #include "gnome-settings-profile.h"
 #include "gnome-settings-bus.h"
 #include "gnome-settings-daemon/gsd-enums.h"
@@ -69,7 +64,6 @@
 #define GSD_POWER_DBUS_NAME                     GSD_DBUS_NAME ".Power"
 #define GSD_POWER_DBUS_PATH                     GSD_DBUS_PATH "/Power"
 #define GSD_POWER_DBUS_INTERFACE                GSD_DBUS_BASE_INTERFACE ".Power"
-#define GSD_POWER_DBUS_INTERFACE_SCREEN         GSD_POWER_DBUS_INTERFACE ".Screen"
 #define GSD_POWER_DBUS_INTERFACE_KEYBOARD       GSD_POWER_DBUS_INTERFACE ".Keyboard"
 
 #define GSD_POWER_MANAGER_NOTIFY_TIMEOUT_SHORT          10 * 1000 /* ms */
@@ -78,6 +72,10 @@
 #define SYSTEMD_DBUS_NAME                       "org.freedesktop.login1"
 #define SYSTEMD_DBUS_PATH                       "/org/freedesktop/login1"
 #define SYSTEMD_DBUS_INTERFACE                  "org.freedesktop.login1.Manager"
+
+#define SHELL_BRIGHTNESS_DBUS_NAME              "org.gnome.Shell.Brightness"
+#define SHELL_BRIGHTNESS_DBUS_PATH              "/org/gnome/Shell/Brightness"
+#define SHELL_BRIGHTNESS_DBUS_INTERFACE         "org.gnome.Shell.Brightness"
 
 /* Time between notifying the user about a critical action and the action itself in UPower. */
 #define GSD_ACTION_DELAY 20
@@ -92,23 +90,19 @@
 /* Convert bandwidth to time constant.  Units of constant are microseconds. */
 #define GSD_AMBIENT_TIME_CONSTANT       (G_USEC_PER_SEC * 1.0f / (2.0f * G_PI * GSD_AMBIENT_BANDWIDTH_HZ))
 
+/* How often to send target brightness updates to the shell.
+ * This is currently 10 times a second; but the shell should handle animating
+ * for us in the future so we can drop this value to ~1 time per second. */
+#define GSD_AMBIENT_SEND_UPDATE_INTERVAL (G_USEC_PER_SEC * 0.1f)
+
+/* Normalize against this factor of the current absolute reading.
+ * The value has been chosen arbitrarily but seems to work in practice. */
+#define GSD_AMBIENT_NORMALIZE_CONSTANT (1.5f)
+
+#define GSD_OVERLAPPING_SLEEP_WARNING_SEPARATION 30 /* Seconds */
+
 static const gchar introspection_xml[] =
 "<node>"
-"  <interface name='org.gnome.SettingsDaemon.Power.Screen'>"
-"    <property name='Brightness' type='i' access='readwrite'/>"
-"    <method name='StepUp'>"
-"      <arg type='i' name='new_percentage' direction='out'/>"
-"      <arg type='s' name='connector' direction='out'/>"
-"    </method>"
-"    <method name='StepDown'>"
-"      <arg type='i' name='new_percentage' direction='out'/>"
-"      <arg type='s' name='connector' direction='out'/>"
-"    </method>"
-"    <method name='Cycle'>"
-"      <arg type='i' name='new_percentage' direction='out'/>"
-"      <arg type='i' name='output_id' direction='out'/>"
-"    </method>"
-"  </interface>"
 "  <interface name='org.gnome.SettingsDaemon.Power.Keyboard'>"
 "    <property name='Brightness' type='i' access='readwrite'/>"
 "    <property name='Steps' type='i' access='read'/>"
@@ -154,9 +148,10 @@ struct _GsdPowerManager
         gboolean                 screensaver_active;
 
         /* State */
-        gboolean                 lid_is_present;
         gboolean                 lid_is_closed;
         gboolean                 session_is_active;
+        gboolean                 screen_blanked;
+        gboolean                 light_claimed;
         UpClient                *up_client;
         GPtrArray               *devices_array;
         UpDevice                *device_composite;
@@ -168,8 +163,7 @@ struct _GsdPowerManager
         gboolean                 battery_is_low; /* battery low, or UPS discharging */
 
         /* Brightness */
-        GsdBacklight            *backlight;
-        gint                     pre_dim_brightness; /* level, not percentage */
+        GDBusProxy              *shell_brightness_proxy;
 
         /* Keyboard */
         GDBusProxy              *upower_kbd_proxy;
@@ -184,9 +178,8 @@ struct _GsdPowerManager
         gboolean                 ambient_norm_required;
         gdouble                  ambient_accumulator;
         gdouble                  ambient_norm_value;
-        gdouble                  ambient_percentage_old;
-        gdouble                  ambient_last_absolute;
-        gint64                   ambient_last_time;
+        gint64                   ambient_update_last_time;
+        gint64                   ambient_set_last_time;
 
         /* Power Profiles */
         GDBusProxy              *power_profiles_proxy;
@@ -217,8 +210,6 @@ struct _GsdPowerManager
         guint                    temporary_unidle_on_ac_id;
         GsdPowerIdleMode         previous_idle_mode;
 
-        guint                    xscreensaver_watchdog_timer_id;
-
         /* Device Properties */
         gboolean                 show_sleep_warnings;
 
@@ -245,6 +236,9 @@ static void     gsd_power_manager_dbus_unregister (GApplication    *app,
 static void      engine_device_warning_changed_cb (UpDevice *device, GParamSpec *pspec, GsdPowerManager *manager);
 static void      do_power_action_type (GsdPowerManager *manager, GsdPowerActionType action_type);
 static void      uninhibit_lid_switch (GsdPowerManager *manager);
+static void      set_temporary_unidle_on_ac (GsdPowerManager *manager, gboolean enable);
+static void      inhibit_suspend (GsdPowerManager *manager);
+static void      uninhibit_suspend (GsdPowerManager *manager);
 static void      stop_inhibit_lid_switch_timer (GsdPowerManager *manager);
 static void      sync_lid_inhibitor (GsdPowerManager *manager);
 static void      main_battery_or_ups_low_changed (GsdPowerManager *manager, gboolean is_low);
@@ -371,6 +365,7 @@ static void
 create_notification (const char *summary,
                      const char *body,
                      const char *icon_name,
+                     NotifyUrgency urgency,
                      NotificationPrivacyScope privacy_scope,
                      NotifyNotification **weak_pointer_location)
 {
@@ -382,9 +377,10 @@ create_notification (const char *summary,
         notify_notification_set_hint_string (notification, "desktop-entry", "gnome-power-panel");
         notify_notification_set_hint_string (notification, "x-gnome-privacy-scope",
                                              notification_privacy_scope_to_string (privacy_scope));
-        notify_notification_set_hint (notification, "image-path", g_variant_new_string (icon_name));
-        notify_notification_set_urgency (notification,
-                                         NOTIFY_URGENCY_CRITICAL);
+        if (icon_name != NULL)
+                notify_notification_set_hint (notification, "image-path",
+                                              g_variant_new_string (icon_name));
+        notify_notification_set_urgency (notification, urgency);
         *weak_pointer_location = notification;
         g_object_add_weak_pointer (G_OBJECT (notification),
                                    (gpointer *) weak_pointer_location);
@@ -435,6 +431,7 @@ engine_ups_discharging (GsdPowerManager *manager, UpDevice *device)
         /* create a new notification */
         create_notification (title, message->str,
                              "battery-low-symbolic",
+                             NOTIFY_URGENCY_NORMAL,
                              NOTIFICATION_PRIVACY_SYSTEM,
                              &manager->notification_ups_discharging);
         notify_notification_set_timeout (manager->notification_ups_discharging,
@@ -467,8 +464,11 @@ manager_critical_action_get (GsdPowerManager *manager)
 static gboolean
 manager_critical_action_stop_sound_cb (GsdPowerManager *manager)
 {
+        ca_context *ca_context;
+
         /* stop playing the alert as it's too late to do anything now */
-        play_loop_stop (&manager->critical_alert_timeout_id);
+        ca_context = gsd_application_get_ca_context (GSD_APPLICATION (manager));
+        play_loop_stop (ca_context, &manager->critical_alert_timeout_id);
 
         return FALSE;
 }
@@ -794,6 +794,7 @@ engine_charge_low (GsdPowerManager *manager, UpDevice *device)
         gdouble percentage;
         guint battery_level;
         UpDeviceKind kind;
+        ca_context *ca_context;
 
         /* get device properties */
         g_object_get (device,
@@ -841,6 +842,7 @@ engine_charge_low (GsdPowerManager *manager, UpDevice *device)
         /* create a new notification */
         create_notification (title, message,
                              "battery-low-symbolic",
+                             NOTIFY_URGENCY_NORMAL,
                              NOTIFICATION_PRIVACY_SYSTEM,
                              &manager->notification_low);
         notify_notification_set_timeout (manager->notification_low,
@@ -850,8 +852,10 @@ engine_charge_low (GsdPowerManager *manager, UpDevice *device)
 
         notify_notification_show (manager->notification_low, NULL);
 
+        ca_context = gsd_application_get_ca_context (GSD_APPLICATION (manager));
+
         /* play the sound, using sounds from the naming spec */
-        ca_context_play (ca_gtk_context_get (), 0,
+        ca_context_play (ca_context, 0,
                          CA_PROP_EVENT_ID, "battery-low",
                          /* TRANSLATORS: this is the sound description */
                          CA_PROP_EVENT_DESCRIPTION, _("Battery is low"), NULL);
@@ -867,6 +871,7 @@ engine_charge_critical (GsdPowerManager *manager, UpDevice *device)
         gdouble percentage;
         guint battery_level;
         UpDeviceKind kind;
+        ca_context *ca_context;
 
         /* get device properties */
         g_object_get (device,
@@ -914,6 +919,7 @@ engine_charge_critical (GsdPowerManager *manager, UpDevice *device)
         /* create a new notification */
         create_notification (title, message,
                              "battery-caution-symbolic",
+                             NOTIFY_URGENCY_CRITICAL,
                              NOTIFICATION_PRIVACY_SYSTEM,
                              &manager->notification_low);
         notify_notification_set_timeout (manager->notification_low,
@@ -921,17 +927,19 @@ engine_charge_critical (GsdPowerManager *manager, UpDevice *device)
 
         notify_notification_show (manager->notification_low, NULL);
 
+        ca_context = gsd_application_get_ca_context (GSD_APPLICATION (manager));
+
         switch (kind) {
 
         case UP_DEVICE_KIND_BATTERY:
         case UP_DEVICE_KIND_UPS:
                 g_debug ("critical charge level reached, starting sound loop");
-                play_loop_start (&manager->critical_alert_timeout_id);
+                play_loop_start (ca_context, &manager->critical_alert_timeout_id);
                 break;
 
         default:
                 /* play the sound, using sounds from the naming spec */
-                ca_context_play (ca_gtk_context_get (), 0,
+                ca_context_play (ca_context, 0,
                                  CA_PROP_EVENT_ID, "battery-caution",
                                  /* TRANSLATORS: this is the sound description */
                                  CA_PROP_EVENT_DESCRIPTION, _("Battery is critically low"), NULL);
@@ -949,6 +957,7 @@ engine_charge_action (GsdPowerManager *manager, UpDevice *device)
         GsdPowerActionType policy;
         guint timer_id;
         UpDeviceKind kind;
+        ca_context *ca_context;
 
         /* get device properties */
         g_object_get (device,
@@ -1006,6 +1015,7 @@ engine_charge_action (GsdPowerManager *manager, UpDevice *device)
         /* create a new notification */
         create_notification (title, message,
                              "battery-action-symbolic",
+                             NOTIFY_URGENCY_CRITICAL,
                              NOTIFICATION_PRIVACY_SYSTEM,
                              &manager->notification_low);
         notify_notification_set_timeout (manager->notification_low,
@@ -1014,8 +1024,10 @@ engine_charge_action (GsdPowerManager *manager, UpDevice *device)
         /* try to show */
         notify_notification_show (manager->notification_low, NULL);
 
+        ca_context = gsd_application_get_ca_context (GSD_APPLICATION (manager));
+
         /* play the sound, using sounds from the naming spec */
-        ca_context_play (ca_gtk_context_get (), 0,
+        ca_context_play (ca_context, 0,
                          CA_PROP_EVENT_ID, "battery-caution",
                          /* TRANSLATORS: this is the sound description */
                          CA_PROP_EVENT_DESCRIPTION, _("Battery is critically low"), NULL);
@@ -1029,6 +1041,7 @@ engine_device_warning_changed_cb (UpDevice *device, GParamSpec *pspec, GsdPowerM
         g_autofree char *serial = NULL;
         UpDeviceLevel warning;
         UpDeviceKind kind;
+        ca_context *ca_context;
 
         g_object_get (device,
                       "serial", &serial,
@@ -1055,7 +1068,8 @@ engine_device_warning_changed_cb (UpDevice *device, GParamSpec *pspec, GsdPowerM
                 /* FIXME: this only handles one notification
                  * for the whole system, instead of one per device */
                 g_debug ("fully charged or charging, hiding notifications if any");
-                play_loop_stop (&manager->critical_alert_timeout_id);
+                ca_context = gsd_application_get_ca_context (GSD_APPLICATION (manager));
+                play_loop_stop (ca_context, &manager->critical_alert_timeout_id);
                 if (kind != UP_DEVICE_KIND_UPS)
                         notify_close_if_showing (&manager->notification_low);
                 else
@@ -1202,6 +1216,92 @@ action_hibernate (GsdPowerManager *manager)
                            "Error calling Hibernate");
 }
 
+static gboolean
+shell_brightness_has_control (GsdPowerManager *manager)
+{
+        g_autoptr (GVariant) has_control_variant = NULL;
+
+        if (!manager->shell_brightness_proxy)
+                return FALSE;
+
+        has_control_variant =
+                g_dbus_proxy_get_cached_property (manager->shell_brightness_proxy,
+                                                  "HasBrightnessControl");
+
+        if (!has_control_variant)
+                return FALSE;
+
+        return g_variant_get_boolean (has_control_variant);
+}
+
+static void
+shell_brightness_set_auto_target_cb (GObject      *source_object,
+                                     GAsyncResult *res,
+                                     gpointer      user_data)
+{
+        g_autoptr (GVariant) result = NULL;
+        g_autoptr (GError) error = NULL;
+
+        result = g_dbus_proxy_call_finish (G_DBUS_PROXY (source_object),
+                                           res,
+                                           &error);
+        if (result)
+                return;
+
+        g_warning ("couldn't set the auto brightness target: %s",
+                   error->message);
+}
+
+static void
+shell_brightness_set_auto_target (GsdPowerManager *manager,
+                                  double           target)
+{
+        if (!manager->shell_brightness_proxy)
+                return;
+
+        g_dbus_proxy_call (G_DBUS_PROXY (manager->shell_brightness_proxy),
+                           "SetAutoBrightnessTarget",
+                           g_variant_new ("(d)", target),
+                           G_DBUS_CALL_FLAGS_NONE,
+                           -1, NULL,
+                           shell_brightness_set_auto_target_cb, NULL);
+}
+
+static void
+shell_brightness_set_dimming_cb (GObject      *source_object,
+                                 GAsyncResult *res,
+                                 gpointer      user_data)
+{
+        GsdPowerManager *manager = user_data;
+        g_autoptr (GVariant) result = NULL;
+        g_autoptr (GError) error = NULL;
+
+        result = g_dbus_proxy_call_finish (G_DBUS_PROXY (source_object),
+                                           res,
+                                           &error);
+        if (result) {
+                manager->ambient_norm_required = TRUE;
+                return;
+        }
+
+        g_warning ("couldn't change dimming: %s", error->message);
+}
+
+static void
+shell_brightness_set_dimming (GsdPowerManager *manager,
+                              gboolean         enable)
+{
+        if (!manager->shell_brightness_proxy)
+                return;
+
+        g_dbus_proxy_call (G_DBUS_PROXY (manager->shell_brightness_proxy),
+                           "SetDimming",
+                           g_variant_new ("(b)", enable),
+                           G_DBUS_CALL_FLAGS_NONE,
+                           -1, NULL,
+                           shell_brightness_set_dimming_cb,
+                           manager);
+}
 
 static void
 light_claimed_cb (GObject      *source_object,
@@ -1228,28 +1328,42 @@ light_released_cb (GObject      *source_object,
                    GAsyncResult *res,
                    gpointer      user_data)
 {
+        GsdPowerManager *manager = GSD_POWER_MANAGER (user_data);
         g_autoptr(GError) error = NULL;
         g_autoptr(GVariant) result = NULL;
 
         result = g_dbus_proxy_call_finish (G_DBUS_PROXY (source_object),
                                            res,
                                            &error);
-        if (result == NULL) {
+        if (result == NULL)
                 g_warning ("Release of light sensors failed: %s", error->message);
-                return;
-        }
+
+        shell_brightness_set_auto_target (manager, -1.0);
 }
 
+static gboolean
+iio_proxy_should_claim_light (GsdPowerManager *manager)
+{
+        if (!shell_brightness_has_control (manager))
+                return FALSE;
+        if (!manager->session_is_active)
+                return FALSE;
+        if (manager->screen_blanked)
+                return FALSE;
+	if (!g_settings_get_boolean (manager->settings, "ambient-enabled"))
+		return FALSE;
+
+        return TRUE;
+}
 
 static void
-iio_proxy_claim_light (GsdPowerManager *manager, gboolean active)
+iio_proxy_claim_light (GsdPowerManager *manager,
+                       gboolean         active)
 {
         if (manager->iio_proxy == NULL)
                 return;
-        if (!manager->backlight)
+        if (manager->light_claimed == !!active)
                 return;
-	if (active && !manager->session_is_active)
-		return;
 
         /* FIXME:
          * Remove when iio-sensor-proxy sends events only to clients instead
@@ -1273,6 +1387,14 @@ iio_proxy_claim_light (GsdPowerManager *manager, gboolean active)
                            manager->cancellable,
                            active ? light_claimed_cb : light_released_cb,
                            manager);
+
+        manager->light_claimed = !!active;
+}
+
+static void
+iio_proxy_maybe_claim_light (GsdPowerManager *manager)
+{
+        iio_proxy_claim_light (manager, iio_proxy_should_claim_light (manager));
 }
 
 typedef enum {
@@ -1294,19 +1416,21 @@ set_power_saving_mode (GsdPowerManager  *manager,
 }
 
 static void
-backlight_enable (GsdPowerManager *manager)
+enable_monitors (GsdPowerManager *manager)
 {
-        iio_proxy_claim_light (manager, TRUE);
         set_power_saving_mode (manager, GSD_POWER_SAVE_MODE_ON);
+        manager->screen_blanked = FALSE;
+        iio_proxy_maybe_claim_light (manager);
 
         g_debug ("TESTSUITE: Unblanked screen");
 }
 
 static void
-backlight_disable (GsdPowerManager *manager)
+disable_monitors (GsdPowerManager *manager)
 {
-        iio_proxy_claim_light (manager, FALSE);
         set_power_saving_mode (manager, GSD_POWER_SAVE_MODE_OFF);
+        manager->screen_blanked = TRUE;
+        iio_proxy_maybe_claim_light (manager);
 
         g_debug ("TESTSUITE: Blanked screen");
 }
@@ -1332,7 +1456,7 @@ do_power_action_type (GsdPowerManager *manager,
                 action_poweroff (manager);
                 break;
         case GSD_POWER_ACTION_BLANK:
-                backlight_disable (manager);
+                disable_monitors (manager);
                 break;
         case GSD_POWER_ACTION_NOTHING:
                 break;
@@ -1499,8 +1623,12 @@ restart_inhibit_lid_switch_timer (GsdPowerManager *manager)
 static void
 do_lid_open_action (GsdPowerManager *manager)
 {
+        ca_context *ca_context;
+
+        ca_context = gsd_application_get_ca_context (GSD_APPLICATION (manager));
+
         /* play a sound, using sounds from the naming spec */
-        ca_context_play (ca_gtk_context_get (), 0,
+        ca_context_play (ca_context, 0,
                          CA_PROP_EVENT_ID, "lid-open",
                          /* TRANSLATORS: this is the sound description */
                          CA_PROP_EVENT_DESCRIPTION, _("Lid has been opened"),
@@ -1533,8 +1661,12 @@ lock_screensaver (GsdPowerManager *manager)
 static void
 do_lid_closed_action (GsdPowerManager *manager)
 {
+        ca_context *ca_context;
+
+        ca_context = gsd_application_get_ca_context (GSD_APPLICATION (manager));
+
         /* play a sound, using sounds from the naming spec */
-        ca_context_play (ca_gtk_context_get (), 0,
+        ca_context_play (ca_context, 0,
                          CA_PROP_EVENT_ID, "lid-close",
                          /* TRANSLATORS: this is the sound description */
                          CA_PROP_EVENT_DESCRIPTION, _("Lid has been closed"),
@@ -1556,20 +1688,23 @@ do_lid_closed_action (GsdPowerManager *manager)
 }
 
 static void
-lid_state_changed_cb (UpClient *client, GParamSpec *pspec, GsdPowerManager *manager)
+logind_proxy_changed_cb (GDBusProxy *proxy,
+                         GVariant   *changed_properties,
+                         GStrv       invalidated_properties,
+                         gpointer    user_data)
 {
+        GsdPowerManager *manager = user_data;
+        g_autoptr(GVariant) lid_closed = NULL;
         gboolean tmp;
 
-        if (!manager->lid_is_present)
-                return;
+        lid_closed = g_dbus_proxy_get_cached_property (proxy, "LidClosed");
+        if (lid_closed == NULL)
+            return;
 
-        /* same lid state */
-        /* FIXME: https://gitlab.gnome.org/GNOME/gnome-settings-daemon/-/issues/859 */
-        G_GNUC_BEGIN_IGNORE_DEPRECATIONS
-        tmp = up_client_get_lid_is_closed (manager->up_client);
-        G_GNUC_END_IGNORE_DEPRECATIONS
+        tmp = g_variant_get_boolean (lid_closed);
         if (manager->lid_is_closed == tmp)
                 return;
+
         manager->lid_is_closed = tmp;
         g_debug ("up changed: lid is now %s", tmp ? "closed" : "open");
 
@@ -1639,32 +1774,6 @@ backlight_iface_emit_changed (GsdPowerManager *manager,
                                        "BrightnessChanged",
                                        g_variant_new ("(is)", value, source),
                                        NULL);
-}
-
-static void
-backlight_notify_brightness_cb (GsdPowerManager *manager, GParamSpec *pspec, GsdBacklight *backlight)
-{
-        backlight_iface_emit_changed (manager, GSD_POWER_DBUS_INTERFACE_SCREEN,
-                                      gsd_backlight_get_brightness (backlight), NULL);
-}
-
-static void
-display_backlight_dim (GsdPowerManager *manager,
-                       gint idle_percentage)
-{
-        gint brightness;
-
-        if (!manager->backlight)
-                return;
-
-        /* Fetch the current target brightness (not the actual display brightness)
-         * and return if it is already lower than the idle percentage. */
-        brightness = gsd_backlight_get_target_brightness (manager->backlight);
-        if (brightness < idle_percentage)
-                return;
-
-        manager->pre_dim_brightness = brightness;
-        gsd_backlight_set_brightness_async (manager->backlight, idle_percentage, NULL, NULL, NULL);
 }
 
 static gboolean
@@ -1767,7 +1876,6 @@ idle_set_mode (GsdPowerManager *manager, GsdPowerIdleMode mode)
                 return;
         }
 
-        manager->current_idle_mode = mode;
         g_debug ("Doing a state transition: %s", idle_mode_to_string (mode));
 
         /* if we're moving to an idle mode, make sure
@@ -1788,7 +1896,7 @@ idle_set_mode (GsdPowerManager *manager, GsdPowerIdleMode mode)
                 /* display backlight */
                 idle_percentage = g_settings_get_int (manager->settings,
                                                       "idle-brightness");
-                display_backlight_dim (manager, idle_percentage);
+                shell_brightness_set_dimming (manager, TRUE);
 
                 /* keyboard backlight */
                 ret = kbd_backlight_dim (manager, idle_percentage, &error);
@@ -1802,7 +1910,7 @@ idle_set_mode (GsdPowerManager *manager, GsdPowerIdleMode mode)
         /* turn off screen and kbd */
         } else if (mode == GSD_POWER_IDLE_MODE_BLANK) {
 
-                backlight_disable (manager);
+                disable_monitors (manager);
 
                 /* only toggle keyboard if present and not already toggled */
                 if (manager->upower_kbd_proxy &&
@@ -1824,21 +1932,22 @@ idle_set_mode (GsdPowerManager *manager, GsdPowerIdleMode mode)
                         action_type = g_settings_get_enum (manager->settings,
                                                            "sleep-inactive-ac-type");
                 }
+
+                if (is_action_inhibited (manager, action_type)) {
+                        /* return without changing idle mode, so the timer can
+                         * fire again once uninhibited */
+                        g_debug ("sleep action inhibited, ignoring");
+                        return;
+                }
+
                 do_power_action_type (manager, action_type);
 
         /* turn on screen and restore user-selected brightness level */
         } else if (mode == GSD_POWER_IDLE_MODE_NORMAL) {
 
-                backlight_enable (manager);
+                enable_monitors (manager);
 
-                /* reset brightness if we dimmed */
-                if (manager->backlight && manager->pre_dim_brightness >= 0) {
-                        gsd_backlight_set_brightness_async (manager->backlight,
-                                                            manager->pre_dim_brightness,
-                                                            NULL, NULL, NULL);
-                        /* XXX: Ideally we would do this from the async callback. */
-                        manager->pre_dim_brightness = -1;
-                }
+                shell_brightness_set_dimming (manager, FALSE);
 
                 /* only toggle keyboard if present and already toggled off */
                 if (manager->upower_kbd_proxy &&
@@ -1865,6 +1974,8 @@ idle_set_mode (GsdPowerManager *manager, GsdPowerIdleMode mode)
                 }
 
         }
+
+        manager->current_idle_mode = mode;
 }
 
 static gboolean
@@ -1966,6 +2077,7 @@ idle_configure (GsdPowerManager *manager)
                 clear_idle_watch (manager->idle_monitor,
                                   &manager->idle_sleep_warning_id);
                 notify_close_if_showing (&manager->notification_sleep_warning);
+                set_temporary_unidle_on_ac (manager, FALSE);
                 return;
         }
 
@@ -1986,53 +2098,6 @@ idle_configure (GsdPowerManager *manager)
                           &manager->idle_sleep_id);
         clear_idle_watch (manager->idle_monitor,
                           &manager->idle_sleep_warning_id);
-
-        /* don't do any power saving if we're a VM */
-        if (manager->is_virtual_machine &&
-            (action_type == GSD_POWER_ACTION_SUSPEND ||
-             action_type == GSD_POWER_ACTION_HIBERNATE)) {
-                g_debug ("Ignoring sleep timeout with suspend action inside VM");
-                timeout_sleep = 0;
-        }
-
-        /* don't do any automatic logout if we are in GDM */
-        if (g_getenv ("RUNNING_UNDER_GDM") &&
-            (action_type == GSD_POWER_ACTION_LOGOUT)) {
-                g_debug ("Ignoring sleep timeout with logout action inside GDM");
-                timeout_sleep = 0;
-        }
-
-        if (timeout_sleep != 0) {
-                g_debug ("setting up sleep callback %is", timeout_sleep);
-
-                if (action_type != GSD_POWER_ACTION_NOTHING) {
-                        manager->idle_sleep_id = gnome_idle_monitor_add_idle_watch (manager->idle_monitor,
-                                                                                          timeout_sleep * 1000,
-                                                                                          idle_triggered_idle_cb, manager, NULL);
-                }
-
-                if (action_type == GSD_POWER_ACTION_LOGOUT ||
-                    action_type == GSD_POWER_ACTION_SUSPEND ||
-                    action_type == GSD_POWER_ACTION_HIBERNATE) {
-                        guint timeout_sleep_warning_msec;
-
-                        manager->sleep_action_type = action_type;
-                        timeout_sleep_warning_msec = timeout_sleep * IDLE_DELAY_TO_IDLE_DIM_MULTIPLIER * 1000;
-                        if (timeout_sleep_warning_msec * 1000 < MINIMUM_IDLE_DIM_DELAY) {
-                                /* 0 is not a valid idle timeout */
-                                timeout_sleep_warning_msec = 1;
-                        }
-
-                        g_debug ("setting up sleep warning callback %i msec", timeout_sleep_warning_msec);
-
-                        manager->idle_sleep_warning_id = gnome_idle_monitor_add_idle_watch (manager->idle_monitor,
-                                                                                                  timeout_sleep_warning_msec,
-                                                                                                  idle_triggered_idle_cb, manager, NULL);
-                }
-        }
-
-        if (manager->idle_sleep_warning_id == 0)
-                notify_close_if_showing (&manager->notification_sleep_warning);
 
         /* set up dim callback for when the screen lock is not active,
          * but only if we actually want to dim. */
@@ -2059,6 +2124,62 @@ idle_configure (GsdPowerManager *manager)
                 }
         }
 
+        /* don't do any power saving if we're a VM */
+        if (manager->is_virtual_machine &&
+            (action_type == GSD_POWER_ACTION_SUSPEND ||
+             action_type == GSD_POWER_ACTION_HIBERNATE)) {
+                g_debug ("Ignoring sleep timeout with suspend action inside VM");
+                timeout_sleep = 0;
+        }
+
+        /* don't do any automatic logout if we are in GDM */
+        if (g_getenv ("RUNNING_UNDER_GDM") &&
+            (action_type == GSD_POWER_ACTION_LOGOUT)) {
+                g_debug ("Ignoring sleep timeout with logout action inside GDM");
+                timeout_sleep = 0;
+        }
+
+        if (timeout_sleep != 0) {
+                g_debug ("setting up sleep callback %is", timeout_sleep);
+
+                if (action_type != GSD_POWER_ACTION_NOTHING) {
+                        manager->idle_sleep_id = gnome_idle_monitor_add_idle_watch (manager->idle_monitor,
+                                                                                    timeout_sleep * 1000,
+                                                                                    idle_triggered_idle_cb, manager, NULL);
+                }
+
+                if (action_type == GSD_POWER_ACTION_LOGOUT ||
+                    action_type == GSD_POWER_ACTION_SUSPEND ||
+                    action_type == GSD_POWER_ACTION_HIBERNATE) {
+                        guint timeout_sleep_warning;
+
+                        manager->sleep_action_type = action_type;
+                        timeout_sleep_warning = timeout_sleep * IDLE_DELAY_TO_IDLE_DIM_MULTIPLIER;
+
+                        if (timeout_dim != 0 && timeout_sleep_warning == timeout_dim) {
+                                /* If both timeouts overlap, schedule the sleep notification a bit earlier */
+                                timeout_sleep_warning =
+                                        (timeout_sleep_warning > GSD_OVERLAPPING_SLEEP_WARNING_SEPARATION) ?
+                                        timeout_sleep_warning - GSD_OVERLAPPING_SLEEP_WARNING_SEPARATION :
+                                        timeout_dim * IDLE_DELAY_TO_IDLE_DIM_MULTIPLIER;
+                        }
+
+                        if (timeout_sleep_warning < MINIMUM_IDLE_DIM_DELAY) {
+                                /* 0 is not a valid idle timeout */
+                                timeout_sleep_warning = 1;
+                        }
+
+                        g_debug ("setting up sleep warning callback %i msec", timeout_sleep_warning * 1000);
+
+                        manager->idle_sleep_warning_id = gnome_idle_monitor_add_idle_watch (manager->idle_monitor,
+                                                                                            timeout_sleep_warning * 1000,
+                                                                                            idle_triggered_idle_cb, manager, NULL);
+                }
+        }
+
+        if (manager->idle_sleep_warning_id == 0)
+                notify_close_if_showing (&manager->notification_sleep_warning);
+
         clear_idle_watch (manager->idle_monitor,
                           &manager->idle_dim_id);
 
@@ -2066,8 +2187,8 @@ idle_configure (GsdPowerManager *manager)
                 g_debug ("setting up dim callback for %is", timeout_dim);
 
                 manager->idle_dim_id = gnome_idle_monitor_add_idle_watch (manager->idle_monitor,
-                                                                                timeout_dim * 1000,
-                                                                                idle_triggered_idle_cb, manager, NULL);
+                                                                          timeout_dim * 1000,
+                                                                          idle_triggered_idle_cb, manager, NULL);
         }
 }
 
@@ -2182,18 +2303,51 @@ set_temporary_unidle_on_ac (GsdPowerManager *manager,
         }
 }
 
+static gboolean
+should_set_temporary_unidle_on_ac (GsdPowerManager *manager)
+{
+        /* Do not unidle if lid is closed */
+        if (manager->lid_is_closed)
+                return FALSE;
+
+        /* Do not unidle if we are not in an active session */
+        if (! manager->session_is_active)
+                return FALSE;
+
+        /* Unidle is already running, so we will need to reset the timer */
+        if (manager->temporary_unidle_on_ac_id != 0)
+                return TRUE;
+
+        /* Do not unidle if our current state isn't dim or blank */
+        if (manager->current_idle_mode != GSD_POWER_IDLE_MODE_BLANK &&
+            manager->current_idle_mode != GSD_POWER_IDLE_MODE_DIM)
+                return FALSE;
+
+        return TRUE;
+}
+
+static void
+update_temporary_unidle_on_ac (GsdPowerManager *manager)
+{
+        set_temporary_unidle_on_ac(manager, should_set_temporary_unidle_on_ac (manager));
+}
+
 static void
 up_client_on_battery_cb (UpClient *client,
                          GParamSpec *pspec,
                          GsdPowerManager *manager)
 {
+        ca_context *ca_context;
+
+        ca_context = gsd_application_get_ca_context (GSD_APPLICATION (manager));
+
         if (up_client_get_on_battery (manager->up_client)) {
-                ca_context_play (ca_gtk_context_get (), 0,
+                ca_context_play (ca_context, 0,
                                  CA_PROP_EVENT_ID, "power-unplug",
                                  /* TRANSLATORS: this is the sound description */
                                  CA_PROP_EVENT_DESCRIPTION, _("On battery power"), NULL);
         } else {
-                ca_context_play (ca_gtk_context_get (), 0,
+                ca_context_play (ca_context, 0,
                                  CA_PROP_EVENT_ID, "power-plug",
                                  /* TRANSLATORS: this is the sound description */
                                  CA_PROP_EVENT_DESCRIPTION, _("On AC power"), NULL);
@@ -2202,13 +2356,7 @@ up_client_on_battery_cb (UpClient *client,
 
         idle_configure (manager);
 
-        if (manager->lid_is_closed)
-                return;
-
-        if (manager->current_idle_mode == GSD_POWER_IDLE_MODE_BLANK ||
-            manager->current_idle_mode == GSD_POWER_IDLE_MODE_DIM ||
-            manager->temporary_unidle_on_ac_id != 0)
-                set_temporary_unidle_on_ac (manager, TRUE);
+        update_temporary_unidle_on_ac (manager);
 }
 
 static void
@@ -2263,15 +2411,19 @@ handle_screensaver_active (GsdPowerManager *manager,
                  * and its fade has finished.
                  *
                  * See also idle_configure() */
-                if (active)
+                if (active) {
                         idle_set_mode (manager, GSD_POWER_IDLE_MODE_BLANK);
+                        uninhibit_suspend (manager);
+                } else {
+                        inhibit_suspend (manager);
+                }
         }
 }
 
 static void
 handle_wake_up_screen (GsdPowerManager *manager)
 {
-        set_temporary_unidle_on_ac (manager, TRUE);
+        update_temporary_unidle_on_ac (manager);
 }
 
 static void
@@ -2467,17 +2619,17 @@ show_sleep_warning (GsdPowerManager *manager)
         switch (manager->sleep_action_type) {
         case GSD_POWER_ACTION_LOGOUT:
                 create_notification (_("Automatic Logout"), _("You will soon log out because of inactivity"),
-                                     NULL, NOTIFICATION_PRIVACY_USER,
+                                     NULL, NOTIFY_URGENCY_CRITICAL, NOTIFICATION_PRIVACY_USER,
                                      &manager->notification_sleep_warning);
                 break;
         case GSD_POWER_ACTION_SUSPEND:
                 create_notification (_("Automatic Suspend"), _("Suspending soon because of inactivity"),
-                                     NULL, NOTIFICATION_PRIVACY_SYSTEM,
+                                     NULL, NOTIFY_URGENCY_CRITICAL, NOTIFICATION_PRIVACY_SYSTEM,
                                      &manager->notification_sleep_warning);
                 break;
         case GSD_POWER_ACTION_HIBERNATE:
                 create_notification (_("Automatic Hibernation"), _("Suspending soon because of inactivity"),
-                                     NULL, NOTIFICATION_PRIVACY_SYSTEM,
+                                     NULL, NOTIFY_URGENCY_CRITICAL, NOTIFICATION_PRIVACY_SYSTEM,
                                      &manager->notification_sleep_warning);
                 break;
         default:
@@ -2529,7 +2681,7 @@ idle_triggered_idle_cb (GnomeIdleMonitor *monitor,
                         show_sleep_warning (manager);
                 }
                 if (manager->user_active_id < 1) {
-                        manager->user_active_id = 
+                        manager->user_active_id =
                                 gnome_idle_monitor_add_user_active_watch (manager->idle_monitor,
                                                                           idle_became_active_cb,
                                                                           manager,
@@ -2559,19 +2711,6 @@ idle_became_active_cb (GnomeIdleMonitor *monitor,
 }
 
 static void
-ch_backlight_renormalize (GsdPowerManager *manager)
-{
-        if (manager->ambient_percentage_old < 0)
-                return;
-        if (manager->ambient_last_absolute < 0)
-                return;
-        manager->ambient_norm_value = manager->ambient_last_absolute /
-                                        (gdouble) manager->ambient_percentage_old;
-        manager->ambient_norm_value *= 100.f;
-        manager->ambient_norm_required = FALSE;
-}
-
-static void
 engine_settings_key_changed_cb (GSettings *settings,
                                 const gchar *key,
                                 GsdPowerManager *manager)
@@ -2589,6 +2728,10 @@ engine_settings_key_changed_cb (GSettings *settings,
                 else
                         disable_power_saver (manager);
                 return;
+        }
+        if (g_str_equal (key, "ambient-enabled")) {
+                iio_proxy_maybe_claim_light (manager);
+		return;
         }
 }
 
@@ -2609,12 +2752,9 @@ engine_session_properties_changed_cb (GDBusProxy      *session,
                 manager->session_is_active = active;
                 /* when doing the fast-user-switch into a new account,
                  * ensure the new account is undimmed and with the backlight on */
-                if (active) {
+                if (active)
                         idle_set_mode (manager, GSD_POWER_IDLE_MODE_NORMAL);
-                        iio_proxy_claim_light (manager, TRUE);
-                } else {
-                        iio_proxy_claim_light (manager, FALSE);
-                }
+                iio_proxy_maybe_claim_light (manager);
                 g_variant_unref (v);
 
                 sync_lid_inhibitor (manager);
@@ -2793,17 +2933,25 @@ has_external_monitor_changed (GsdPowerManager *manager)
 static void
 handle_suspend_actions (GsdPowerManager *manager)
 {
+        gboolean do_lock;
+
         /* close any existing notification about idleness */
         notify_close_if_showing (&manager->notification_sleep_warning);
-        backlight_disable (manager);
-        uninhibit_suspend (manager);
+
+        do_lock = g_settings_get_boolean (manager->settings_screensaver,
+                                          "lock-enabled");
+
+        if (!do_lock || manager->screensaver_active) {
+                disable_monitors (manager);
+                uninhibit_suspend (manager);
+        }
 }
 
 static void
 handle_resume_actions (GsdPowerManager *manager)
 {
         /* ensure we turn the panel back on after resume */
-        backlight_enable (manager);
+        enable_monitors (manager);
 
         /* set up the delay again */
         inhibit_suspend (manager);
@@ -2832,15 +2980,15 @@ logind_proxy_signal_cb (GDBusProxy  *proxy,
 static void
 iio_proxy_changed (GsdPowerManager *manager)
 {
-        GVariant *val_has = NULL;
-        GVariant *val_als = NULL;
+        g_autoptr (GVariant) val_has = NULL;
+        g_autoptr (GVariant) val_als = NULL;
+        gdouble ambient_last_absolute;
         gdouble brightness;
         gdouble alpha;
         gint64 current_time;
-        gint pc;
 
         /* no display hardware */
-        if (!manager->backlight)
+        if (!shell_brightness_has_control (manager))
                 return;
 
         /* disabled */
@@ -2850,31 +2998,34 @@ iio_proxy_changed (GsdPowerManager *manager)
         /* get latest results, which do not have to be Lux */
         val_has = g_dbus_proxy_get_cached_property (manager->iio_proxy, "HasAmbientLight");
         if (val_has == NULL || !g_variant_get_boolean (val_has))
-                goto out;
+                return;
         val_als = g_dbus_proxy_get_cached_property (manager->iio_proxy, "LightLevel");
-        if (val_als == NULL || g_variant_get_double (val_als) == 0.0)
-                goto out;
-        manager->ambient_last_absolute = g_variant_get_double (val_als);
-        g_debug ("Read last absolute light level: %f", manager->ambient_last_absolute);
+        if (val_als == NULL || g_variant_get_double (val_als) <= 0.f)
+                return;
+        ambient_last_absolute = g_variant_get_double (val_als);
+        g_debug ("Read absolute light level: %f", ambient_last_absolute);
 
         /* the user has asked to renormalize */
         if (manager->ambient_norm_required) {
-                g_debug ("Renormalizing light level from old light percentage: %.1f%%",
-                         manager->ambient_percentage_old);
-                manager->ambient_accumulator = manager->ambient_percentage_old;
-                ch_backlight_renormalize (manager);
+                g_debug ("Normalizing light level");
+
+                manager->ambient_norm_value = ambient_last_absolute * GSD_AMBIENT_NORMALIZE_CONSTANT;
+                if (manager->ambient_accumulator <= 0.f)
+                        manager->ambient_accumulator = 100.f / GSD_AMBIENT_NORMALIZE_CONSTANT;
+
+                manager->ambient_norm_required = FALSE;
         }
 
         /* time-weighted constant for moving average */
         current_time = g_get_monotonic_time();
-        if (manager->ambient_last_time)
-                alpha = 1.0f / (1.0f + (GSD_AMBIENT_TIME_CONSTANT / (current_time - manager->ambient_last_time)));
+        if (manager->ambient_update_last_time)
+                alpha = 1.0f / (1.0f + (GSD_AMBIENT_TIME_CONSTANT / (current_time - manager->ambient_update_last_time)));
         else
                 alpha = 0.0f;
-        manager->ambient_last_time = current_time;
+        manager->ambient_update_last_time = current_time;
 
         /* calculate exponential weighted moving average */
-        brightness = manager->ambient_last_absolute * 100.f / manager->ambient_norm_value;
+        brightness = ambient_last_absolute * 100.f / manager->ambient_norm_value;
         brightness = MIN (brightness, 100.f);
         brightness = MAX (brightness, 0.f);
 
@@ -2883,21 +3034,16 @@ iio_proxy_changed (GsdPowerManager *manager)
 
         /* no valid readings yet */
         if (manager->ambient_accumulator < 0.f)
-                goto out;
+                return;
 
-        /* set new value */
-        g_debug ("Setting brightness from ambient %.1f%%",
+        g_debug ("Calculated new target brightness from ambient: %.1f%%",
                  manager->ambient_accumulator);
-        pc = manager->ambient_accumulator;
 
-        if (manager->backlight)
-                gsd_backlight_set_brightness_async (manager->backlight, pc, NULL, NULL, NULL);
-
-        /* Assume setting worked. */
-        manager->ambient_percentage_old = pc;
-out:
-        g_clear_pointer (&val_has, g_variant_unref);
-        g_clear_pointer (&val_als, g_variant_unref);
+        if (current_time - manager->ambient_set_last_time >= GSD_AMBIENT_SEND_UPDATE_INTERVAL) {
+                shell_brightness_set_auto_target (manager,
+                                                  manager->ambient_accumulator / 100.0);
+                manager->ambient_set_last_time = current_time;
+        }
 }
 
 static void
@@ -2925,7 +3071,7 @@ iio_proxy_appeared_cb (GDBusConnection *connection,
                                                "net.hadess.SensorProxy",
                                                NULL,
                                                NULL);
-        iio_proxy_claim_light (manager, TRUE);
+        iio_proxy_maybe_claim_light (manager);
 }
 
 static void
@@ -2935,6 +3081,16 @@ iio_proxy_vanished_cb (GDBusConnection *connection,
 {
         GsdPowerManager *manager = GSD_POWER_MANAGER (user_data);
         g_clear_object (&manager->iio_proxy);
+}
+
+static void
+on_brightness_changed_by_user (GsdPowerManager *manager)
+{
+        /* Brightness was changed by the user, we need a new baseline
+         * for the normalization being applied.
+         */
+        g_debug ("User brightness change detected, re-normalizing");
+        manager->ambient_norm_required = TRUE;
 }
 
 static gboolean
@@ -2983,6 +3139,7 @@ static void
 gsd_power_manager_startup (GApplication *app)
 {
         GsdPowerManager *manager = GSD_POWER_MANAGER (app);
+        g_autoptr(GVariant) variant = NULL;
         g_autoptr (GError) error = NULL;
         g_autofree char *chassis_type = NULL;
         g_debug ("Starting power manager");
@@ -2991,12 +3148,11 @@ gsd_power_manager_startup (GApplication *app)
         /* Check whether we are running in a VM */
         manager->is_virtual_machine = gsd_power_is_hardware_a_vm ();
 
-        /* FIXME: https://gitlab.gnome.org/GNOME/gnome-settings-daemon/-/issues/859 */
-        G_GNUC_BEGIN_IGNORE_DEPRECATIONS
-        manager->lid_is_present = up_client_get_lid_is_present (manager->up_client);
-        if (manager->lid_is_present)
-                manager->lid_is_closed = up_client_get_lid_is_closed (manager->up_client);
-        G_GNUC_END_IGNORE_DEPRECATIONS
+        variant = g_dbus_proxy_get_cached_property (manager->logind_proxy,
+                                                    "LidClosed");
+        manager->lid_is_closed = variant ? g_variant_get_boolean (variant) : FALSE;
+        g_signal_connect (manager->logind_proxy, "g-properties-changed",
+                          G_CALLBACK (logind_proxy_changed_cb), manager);
 
         chassis_type = gnome_settings_get_chassis_type ();
         if (g_strcmp0 (chassis_type, "tablet") == 0 || g_strcmp0 (chassis_type, "handset") == 0) {
@@ -3020,17 +3176,8 @@ gsd_power_manager_startup (GApplication *app)
         manager->ambient_norm_required = TRUE;
         manager->ambient_accumulator = -1.f;
         manager->ambient_norm_value = -1.f;
-        manager->ambient_percentage_old = -1.f;
-        manager->ambient_last_absolute = -1.f;
-        manager->ambient_last_time = 0;
-
-        manager->backlight = gsd_backlight_new (NULL);
-
-        if (manager->backlight)
-                g_signal_connect_object (manager->backlight,
-                                         "notify::brightness",
-                                         G_CALLBACK (backlight_notify_brightness_cb),
-                                         manager, G_CONNECT_SWAPPED);
+        manager->ambient_update_last_time = 0;
+        manager->ambient_set_last_time = 0;
 
         /* Set up a delay inhibitor to be informed about suspend attempts */
         g_signal_connect (manager->logind_proxy, "g-signal",
@@ -3046,15 +3193,12 @@ gsd_power_manager_startup (GApplication *app)
         manager->session_is_active = is_session_active (manager);
 
         /* set up the screens */
-        if (manager->lid_is_present) {
-                manager->display_config =
-                        gnome_settings_bus_get_display_config_proxy ();
+        manager->display_config = gnome_settings_bus_get_display_config_proxy ();
 
-                g_signal_connect_swapped (manager->display_config, "notify::has-external-monitor",
-                                          G_CALLBACK (has_external_monitor_changed), manager);
-                watch_external_monitor ();
-                sync_lid_inhibitor (manager);
-        }
+        g_signal_connect_swapped (manager->display_config, "notify::has-external-monitor",
+                                  G_CALLBACK (has_external_monitor_changed), manager);
+        watch_external_monitor ();
+        sync_lid_inhibitor (manager);
 
         manager->screensaver_proxy = gnome_settings_bus_get_screen_saver_proxy ();
 
@@ -3063,7 +3207,6 @@ gsd_power_manager_startup (GApplication *app)
 
         manager->kbd_brightness_old = -1;
         manager->kbd_brightness_pre_dim = -1;
-        manager->pre_dim_brightness = -1;
         g_signal_connect (manager->settings, "changed",
                           G_CALLBACK (engine_settings_key_changed_cb), manager);
         g_signal_connect (manager->settings_bus, "changed",
@@ -3072,8 +3215,6 @@ gsd_power_manager_startup (GApplication *app)
                           G_CALLBACK (engine_device_added_cb), manager);
         g_signal_connect (manager->up_client, "device-removed",
                           G_CALLBACK (engine_device_removed_cb), manager);
-        g_signal_connect_after (manager->up_client, "notify::lid-is-closed",
-                                G_CALLBACK (lid_state_changed_cb), manager);
         g_signal_connect (manager->up_client, "notify::on-battery",
                           G_CALLBACK (up_client_on_battery_cb), manager);
 
@@ -3100,6 +3241,26 @@ gsd_power_manager_startup (GApplication *app)
                                   power_keyboard_proxy_ready_cb,
                                   manager);
 
+        manager->shell_brightness_proxy =
+                g_dbus_proxy_new_for_bus_sync (G_BUS_TYPE_SESSION,
+                                               G_DBUS_PROXY_FLAGS_DO_NOT_AUTO_START,
+                                               NULL,
+                                               SHELL_BRIGHTNESS_DBUS_NAME,
+                                               SHELL_BRIGHTNESS_DBUS_PATH,
+                                               SHELL_BRIGHTNESS_DBUS_INTERFACE,
+                                               NULL,
+                                               &error);
+        if (manager->shell_brightness_proxy == NULL) {
+                g_debug ("No org.gnome.Shell.Brightness support, "
+                         "dimming and auto brightness is disabled");
+                g_clear_error (&error);
+        }
+
+        g_signal_connect_swapped (manager->shell_brightness_proxy,
+                                  "g-signal::BrightnessChanged",
+                                  G_CALLBACK (on_brightness_changed_by_user),
+                                  manager);
+
         manager->devices_array = g_ptr_array_new_with_free_func (g_object_unref);
         manager->devices_notified_ht = g_hash_table_new_full (g_str_hash, g_str_equal,
                                                               g_free, NULL);
@@ -3117,21 +3278,7 @@ gsd_power_manager_startup (GApplication *app)
         idle_configure (manager);
 
         /* ensure the default dpms timeouts are cleared */
-        backlight_enable (manager);
-
-        if (!gnome_settings_is_wayland ())
-                manager->xscreensaver_watchdog_timer_id = gsd_power_enable_screensaver_watchdog ();
-
-        /* queue a signal in case the proxy from gnome-shell was created before we got here
-           (likely, considering that to get here we need a reply from gnome-shell)
-        */
-        if (manager->backlight) {
-                manager->ambient_percentage_old = gsd_backlight_get_brightness (manager->backlight);
-                backlight_iface_emit_changed (manager, GSD_POWER_DBUS_INTERFACE_SCREEN,
-                                              manager->ambient_percentage_old, NULL);
-        } else {
-                backlight_iface_emit_changed (manager, GSD_POWER_DBUS_INTERFACE_SCREEN, -1, NULL);
-        }
+        enable_monitors (manager);
 
         G_APPLICATION_CLASS (gsd_power_manager_parent_class)->startup (app);
 
@@ -3142,6 +3289,7 @@ static void
 gsd_power_manager_shutdown (GApplication *app)
 {
         GsdPowerManager *manager = GSD_POWER_MANAGER (app);
+        ca_context *ca_context;
 
         g_debug ("Stopping power manager");
 
@@ -3193,15 +3341,12 @@ gsd_power_manager_shutdown (GApplication *app)
         disable_power_saver (manager);
         g_clear_object (&manager->power_profiles_proxy);
 
-        play_loop_stop (&manager->critical_alert_timeout_id);
+        ca_context = gsd_application_get_ca_context (GSD_APPLICATION (manager));
+        play_loop_stop (ca_context, &manager->critical_alert_timeout_id);
 
         g_clear_object (&manager->idle_monitor);
         g_clear_object (&manager->upower_kbd_proxy);
-
-        if (manager->xscreensaver_watchdog_timer_id > 0) {
-                g_source_remove (manager->xscreensaver_watchdog_timer_id);
-                manager->xscreensaver_watchdog_timer_id = 0;
-        }
+        g_clear_object (&manager->shell_brightness_proxy);
 
         g_clear_handle_id (&manager->iio_proxy_watch_id, g_bus_unwatch_name);
 
@@ -3267,91 +3412,6 @@ handle_method_call_keyboard (GsdPowerManager *manager,
 }
 
 static void
-backlight_brightness_step_cb (GObject *object,
-                              GAsyncResult *res,
-                              gpointer user_data)
-{
-        GsdBacklight *backlight = GSD_BACKLIGHT (object);
-        GDBusMethodInvocation *invocation = G_DBUS_METHOD_INVOCATION (user_data);
-        GsdPowerManager *manager;
-        GError *error = NULL;
-        const char *connector;
-        gint brightness;
-
-        manager = g_object_get_data (G_OBJECT (invocation), "gsd-power-manager");
-        brightness = gsd_backlight_set_brightness_finish (backlight, res, &error);
-
-        /* ambient brightness no longer valid */
-        manager->ambient_percentage_old = brightness;
-        manager->ambient_norm_required = TRUE;
-
-        if (error) {
-                g_dbus_method_invocation_take_error (invocation,
-                                                     error);
-        } else {
-                connector = gsd_backlight_get_connector (backlight);
-
-                g_dbus_method_invocation_return_value (invocation,
-                                                       g_variant_new ("(is)",
-                                                                      brightness,
-                                                                      connector ? connector : ""));
-        }
-}
-
-/* Callback */
-static void
-backlight_brightness_set_cb (GObject *object,
-                             GAsyncResult *res,
-                             gpointer user_data)
-{
-        GsdPowerManager *manager = GSD_POWER_MANAGER (user_data);
-        GsdBacklight *backlight = GSD_BACKLIGHT (object);
-        gint brightness;
-
-        /* Return the invocation. */
-        brightness = gsd_backlight_set_brightness_finish (backlight, res, NULL);
-
-        if (brightness >= 0) {
-                manager->ambient_percentage_old = brightness;
-                manager->ambient_norm_required = TRUE;
-        }
-
-        g_object_unref (manager);
-}
-
-static void
-handle_method_call_screen (GsdPowerManager *manager,
-                           const gchar *method_name,
-                           GVariant *parameters,
-                           GDBusMethodInvocation *invocation)
-{
-        if (!manager->backlight) {
-                g_dbus_method_invocation_return_error_literal (invocation,
-                                                               GSD_POWER_MANAGER_ERROR, GSD_POWER_MANAGER_ERROR_NO_BACKLIGHT,
-                                                               "No usable backlight could be found!");
-                return;
-        }
-
-        g_object_set_data_full (G_OBJECT (invocation), "gsd-power-manager", g_object_ref (manager), g_object_unref);
-
-        if (g_strcmp0 (method_name, "StepUp") == 0) {
-                g_debug ("screen step up");
-                gsd_backlight_step_up_async (manager->backlight, NULL, backlight_brightness_step_cb, invocation);
-
-        } else if (g_strcmp0 (method_name, "StepDown") == 0) {
-                g_debug ("screen step down");
-                gsd_backlight_step_down_async (manager->backlight, NULL, backlight_brightness_step_cb, invocation);
-
-        } else if (g_strcmp0 (method_name, "Cycle") == 0) {
-                g_debug ("screen cycle up");
-                gsd_backlight_cycle_up_async (manager->backlight, NULL, backlight_brightness_step_cb, invocation);
-
-        } else {
-                g_assert_not_reached ();
-        }
-}
-
-static void
 handle_method_call (GDBusConnection       *connection,
                     const gchar           *sender,
                     const gchar           *object_path,
@@ -3372,12 +3432,7 @@ handle_method_call (GDBusConnection       *connection,
         g_debug ("Calling method '%s.%s' for Power",
                  interface_name, method_name);
 
-        if (g_strcmp0 (interface_name, GSD_POWER_DBUS_INTERFACE_SCREEN) == 0) {
-                handle_method_call_screen (manager,
-                                           method_name,
-                                           parameters,
-                                           invocation);
-        } else if (g_strcmp0 (interface_name, GSD_POWER_DBUS_INTERFACE_KEYBOARD) == 0) {
+        if (g_strcmp0 (interface_name, GSD_POWER_DBUS_INTERFACE_KEYBOARD) == 0) {
                 handle_method_call_keyboard (manager,
                                              method_name,
                                              parameters,
@@ -3397,20 +3452,7 @@ handle_get_property_other (GsdPowerManager *manager,
         gint32 value;
 
 
-        if (g_strcmp0 (interface_name, GSD_POWER_DBUS_INTERFACE_SCREEN) == 0) {
-                if (g_strcmp0 (property_name, "Brightness") != 0) {
-                        g_set_error (error, G_DBUS_ERROR, G_DBUS_ERROR_FAILED,
-                                     "No such property: %s", property_name);
-                        return NULL;
-                }
-
-                if (manager->backlight)
-                        value = gsd_backlight_get_brightness (manager->backlight);
-                else
-                        value = -1;
-
-                retval = g_variant_new_int32 (value);
-        } else if (manager->upower_kbd_proxy &&
+        if (manager->upower_kbd_proxy &&
                    g_strcmp0 (interface_name, GSD_POWER_DBUS_INTERFACE_KEYBOARD) == 0) {
                 if (g_strcmp0 (property_name, "Brightness") == 0) {
                         value = ABS_TO_PERCENTAGE (0,
@@ -3449,8 +3491,7 @@ handle_get_property (GDBusConnection *connection,
                 return NULL;
         }
 
-        if (g_strcmp0 (interface_name, GSD_POWER_DBUS_INTERFACE_SCREEN) == 0 ||
-                   g_strcmp0 (interface_name, GSD_POWER_DBUS_INTERFACE_KEYBOARD) == 0) {
+        if (g_strcmp0 (interface_name, GSD_POWER_DBUS_INTERFACE_KEYBOARD) == 0) {
                 return handle_get_property_other (manager, interface_name, property_name, error);
         } else {
                 g_set_error (error, G_DBUS_ERROR, G_DBUS_ERROR_FAILED,
@@ -3474,23 +3515,7 @@ handle_set_property_other (GsdPowerManager *manager,
                 return FALSE;
         }
 
-        if (g_strcmp0 (interface_name, GSD_POWER_DBUS_INTERFACE_SCREEN) == 0) {
-                /* To do error reporting we would need to handle the Set call
-                 * instead of doing it through set_property.
-                 * But none of our DBus API users actually read the result. */
-                g_variant_get (value, "i", &brightness_value);
-                if (manager->backlight) {
-                        gsd_backlight_set_brightness_async (manager->backlight, brightness_value,
-                                                            NULL,
-                                                            backlight_brightness_set_cb, g_object_ref (manager));
-                        return TRUE;
-                } else {
-                        g_set_error_literal (error, GSD_POWER_MANAGER_ERROR, GSD_POWER_MANAGER_ERROR_NO_BACKLIGHT,
-                                             "No usable backlight could be found!");
-                        return FALSE;
-                }
-
-        } else if (g_strcmp0 (interface_name, GSD_POWER_DBUS_INTERFACE_KEYBOARD) == 0) {
+        if (g_strcmp0 (interface_name, GSD_POWER_DBUS_INTERFACE_KEYBOARD) == 0) {
                 g_variant_get (value, "i", &brightness_value);
                 brightness_value = PERCENTAGE_TO_ABS (0, manager->kbd_brightness_max,
                                                       brightness_value);
@@ -3529,8 +3554,7 @@ handle_set_property (GDBusConnection *connection,
                 return FALSE;
         }
 
-        if (g_strcmp0 (interface_name, GSD_POWER_DBUS_INTERFACE_SCREEN) == 0 ||
-            g_strcmp0 (interface_name, GSD_POWER_DBUS_INTERFACE_KEYBOARD) == 0) {
+        if (g_strcmp0 (interface_name, GSD_POWER_DBUS_INTERFACE_KEYBOARD) == 0) {
                 return handle_set_property_other (manager, interface_name, property_name, value, error);
         } else {
                 g_set_error (error, G_DBUS_ERROR, G_DBUS_ERROR_FAILED,

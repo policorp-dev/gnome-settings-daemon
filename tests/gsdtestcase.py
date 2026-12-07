@@ -8,6 +8,7 @@ import subprocess
 import time
 import os
 import os.path
+import pwd
 import tempfile
 import fcntl
 import shutil
@@ -19,23 +20,38 @@ from output_checker import OutputChecker
 
 from gi.repository import GLib
 
+def maybe_skip_test():
+    sys.exit(77 if not os.getenv('GSD_TEST_NEVER_SKIP') else 1)
+
 try:
     import dbusmock
 except ImportError:
     sys.stderr.write('You need python-dbusmock (http://pypi.python.org/pypi/python-dbusmock) for this test suite.\n')
-    sys.exit(77)
+    maybe_skip_test()
 
+import dbus
 from dbusmock import DBusTestCase
 
 try:
     from gi.repository import Gio
 except ImportError:
     sys.stderr.write('You need pygobject and the Gio GIR for this test suite.\n')
-    sys.exit(77)
+    maybe_skip_test()
 
-if subprocess.call(['which', 'gnome-session'], stdout=subprocess.DEVNULL) != 0:
-    sys.stderr.write('You need gnome-session for this test suite.\n')
-    sys.exit(77)
+def _gnome_session_libexec(binary):
+    prefix = os.environ.get('GSD_TEST_PREFIX', '/usr')
+    path = os.path.join(prefix, 'libexec', binary)
+    if os.path.exists(path):
+        return path
+    return os.path.join('/usr', 'libexec', binary)
+
+
+_GNOME_SESSION_SERVICE_PATH = _gnome_session_libexec('gnome-session-service')
+_GNOME_SESSION_CTL_PATH = _gnome_session_libexec('gnome-session-ctl')
+
+if not os.path.isfile(_GNOME_SESSION_SERVICE_PATH) or not os.path.isfile(_GNOME_SESSION_CTL_PATH):
+    sys.stderr.write('You need gnome-session-service and gnome-session-ctl for this test suite.\n')
+    maybe_skip_test()
 
 
 top_builddir = os.environ.get('TOP_BUILDDIR',
@@ -62,6 +78,9 @@ class GSDTestCase(DBusTestCase):
         os.environ['GIO_USE_VFS'] = 'local'
         os.environ['GVFS_DISABLE_FUSE'] = '1'
         # we do some string checks, disable translations
+        os.environ.pop('LC_ALL', None)
+        os.environ.pop('LANGUAGE', None)
+        os.environ['LANG'] = 'C.UTF-8'
         os.environ['LC_MESSAGES'] = 'C'
         klass.workdir = tempfile.mkdtemp(prefix='gsd-plugin-test')
         klass.addClassCleanup(shutil.rmtree, klass.workdir)
@@ -178,19 +197,43 @@ class GSDTestCase(DBusTestCase):
 
     def start_session(self):
         self.session_log = OutputChecker()
-        self.session = subprocess.Popen(['gnome-session', '-f',
-                                         '-a', os.path.join(self.workdir, 'autostart'),
-                                         '--session=dummy', '--debug'],
-                                        stdout=self.session_log.fd,
-                                        stderr=subprocess.STDOUT)
+        self.session = subprocess.Popen(
+            [
+                _GNOME_SESSION_SERVICE_PATH,
+                os.path.join(self.workdir, 'autostart'),
+                '--session=dummy',
+            ],
+            stdout=self.session_log.fd,
+            stderr=subprocess.STDOUT,
+        )
         self.session_log.writer_attached()
 
         # wait until the daemon is on the bus
-        self.wait_for_bus_object('org.gnome.SessionManager',
-                                 '/org/gnome/SessionManager',
-                                 timeout=100)
+        self.wait_for_bus_object(
+            'org.gnome.SessionManager', '/org/gnome/SessionManager', timeout=100
+        )
 
-        self.session_log.check_line(b'fill: *** Done adding required components')
+        # signal to gnome-session that it has initialized, tests rely on the
+        # session being active.
+        subprocess.run([_GNOME_SESSION_CTL_PATH, '--signal-init'], check=True)
+
+        # and now wait for the session to become active
+        session_manager = self.session_bus_con.get_object(
+            'org.gnome.SessionManager', '/org/gnome/SessionManager'
+        )
+
+        timeout = 100
+        while timeout > 0:
+            if session_manager.IsSessionRunning(
+                dbus_interface='org.gnome.SessionManager'
+            ):
+                break
+
+            timeout -= 1
+            time.sleep(0.1)
+
+        if timeout <= 0:
+            assert timeout > 0, 'timed out waiting for the session to run'
 
     def stop_session(self):
         '''Stop GNOME session'''
@@ -236,12 +279,56 @@ class GSDTestCase(DBusTestCase):
                                                                   stdout=self.logind_log.fd)
         self.logind_log.writer_attached()
 
-        # Monkey patch SuspendThenHibernate functions in for dbusmock <= 0.17.2
-        # This should be removed once we can depend on dbusmock 0.17.3
-        self.logind_obj.AddMethod('org.freedesktop.login1.Manager', 'SuspendThenHibernate', 'b', '', '')
-        self.logind_obj.AddMethod('org.freedesktop.login1.Manager', 'CanSuspendThenHibernate', '', 's', 'ret = "%s"' % parameters.get('CanSuspendThenHibernate', 'yes'))
+        # Add logind methods not available in dbusmock
+        self.logind_obj.AddMethod(
+            'org.freedesktop.login1.Session', 'SetBrightness', 'ssu', '', ''
+        )
+        self.logind_obj.AddProperty(
+            'org.freedesktop.login1.Manager', 'LidClosed', False
+        )
+        self.logind_obj.AddProperty(
+            'org.freedesktop.login1.Manager', 'OnExternalPower', False
+        )
+        # logind does not send PropertiesChanged signal for OnExternalPower:
+        # https://www.freedesktop.org/software/systemd/man/latest/org.freedesktop.login1.html
+        #     @org.freedesktop.DBus.Property.EmitsChangedSignal("false")
+        #     readonly b OnExternalPower = ...;
+        #
+        # So use a SetOnExternalPower method on the mock interface instead of Set().
+        self.logind_obj.AddMethod(
+            dbusmock.MOCK_IFACE, 'SetOnExternalPower', 'b', '',
+            'self.props["org.freedesktop.login1.Manager"]["OnExternalPower"] = args[0]'
+        )
 
-        self.logind_obj.AddMethod('org.freedesktop.login1.Session', 'SetBrightness', 'ssu', '', '')
+        # gnome-session (gsm-systemd) finds the graphical session over D-Bus by
+        # reading the "Display" property of the "user/self" logind object,
+        # which points at the user's primary graphical session. It then reads
+        # that session's "Active" property to decide whether the session is
+        # active (SessionIsActive), which several tests rely on.
+        #
+        # Provide an active session and a "user/self" object whose "Display"
+        # points at it, so that gnome-session considers the session active.
+        session_id = 'gsdtest'
+        session_path = self.logind_obj.AddSession(
+            session_id, 'seat0',
+            os.getuid(), pwd.getpwuid(os.getuid()).pw_name,
+            True,
+            dbus_interface=dbusmock.MOCK_IFACE)
+
+        self.logind_obj.AddObject(
+            '/org/freedesktop/login1/user/self',
+            'org.freedesktop.login1.User',
+            {
+                'Display': dbus.Struct(
+                    (session_id, dbus.ObjectPath(session_path)),
+                    signature='so'),
+                'Sessions': dbus.Array(
+                    [(session_id, dbus.ObjectPath(session_path))],
+                    signature='(so)'),
+                'State': 'active',
+            },
+            [],
+            dbus_interface=dbusmock.MOCK_IFACE)
 
     def stop_logind(self):
         '''stop mock logind'''
