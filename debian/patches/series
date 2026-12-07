@@ -5,3 +5,4 @@ debian/01_debianize_xrdb.patch
 disable-idle-dim.patch
 POLICORP-add-mic-mute-shortcut.patch
 POLICORP-screensaver-loginctl.patch
+POLICORP-disable-donate-notify.patch
